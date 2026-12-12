@@ -110,7 +110,7 @@ public:
     std::vector<PlacementOut> solve(double timeBudgetSec, int& outBestN, uint32_t seed = 42) {
         using Clock = std::chrono::steady_clock;
         auto startTime = Clock::now();
-        double safeBudget = std::max(0.1, std::min(112.0, timeBudgetSec));
+        double safeBudget = std::max(0.1, std::min(3600.0, timeBudgetSec));
         Clock::time_point deadline = startTime + std::chrono::milliseconds((long long)(safeBudget * 1000.0));
 
         auto expired = [&]() { return Clock::now() >= deadline; };
@@ -164,27 +164,32 @@ public:
             }
         }
 
-        // Sub-mode C: Block Strategy — Periodic Lane Motif Tiling (AA/AB/BA/ABA/BAB with longest-edge + ±2°/±3°/±6°/±9°)
-        // + Leftward Difference-Constraint Compaction! Dominates dense multi-panel polygon sets (e.g. 000042->34, 000000->28)!
+        // Sub-mode C: Block Strategy — Periodic Lane Motif Tiling (AA/AB/BA/ABA/BAB + Concave Spoon-Nesting!)
+        // + Leftward Difference-Constraint Compaction!
         bool hasAnyCircles = false;
         for (const auto& pt : prob.pieces) if (pt.isCircle) hasAnyCircles = true;
         int periodicTrial = 0;
         if (!hasAnyCircles && prob.upperBound <= 120 && !expired() && outBestN < prob.upperBound) {
-            long long pBudgetMs = std::min<long long>(1800, (long long)(safeBudget * 360.0));
+            long long pBudgetMs = std::min<long long>(6000, (long long)(safeBudget * 360.0));
             auto pDeadline = std::min(deadline, Clock::now() + std::chrono::milliseconds(pBudgetMs));
             int jumpTarget = std::max(outBestN + 1, std::min(prob.upperBound, (int)std::floor(0.77 * prob.upperBound)));
-            for (int iter = 0; iter < 6 && !expired() && Clock::now() < pDeadline && outBestN < prob.upperBound; ++iter) {
-                int targetN = (iter == 0) ? jumpTarget : (outBestN + 1);
+            int failsAtTarget = 0;
+            bool jumped = false;
+            while (failsAtTarget < 6 && !expired() && Clock::now() < pDeadline && outBestN < prob.upperBound) {
+                int targetN = (!jumped) ? jumpTarget : (outBestN + 1);
+                jumped = true;
                 if (targetN > prob.upperBound) break;
+                int cfgId = periodicTrial % 12;
+                periodicTrial++;
                 HFPRState pSt(prob.L, prob.W, (int)prob.pieces.size());
-                if (runPeriodicMotifTrial(targetN, periodicTrial++, pSt, pDeadline, rng)) {
+                if (runPeriodicMotifTrial(targetN, cfgId, pSt, pDeadline, rng)) {
                     if (tryCommit(pSt, targetN, "HFPR-BlockStrategy-PeriodicMotif")) {
                         stats.blockStrategyN = std::max(stats.blockStrategyN, targetN);
-                        // Immediately climb +1 using the same winning periodic configuration!
-                        int winIter = periodicTrial - 1;
+                        failsAtTarget = 0;
+                        // Immediately climb +1 using the same winning config first!
                         while (outBestN < prob.upperBound && !expired() && Clock::now() < pDeadline) {
                             HFPRState climbSt(prob.L, prob.W, (int)prob.pieces.size());
-                            if (runPeriodicMotifTrial(outBestN + 1, winIter, climbSt, pDeadline, rng)) {
+                            if (runPeriodicMotifTrial(outBestN + 1, cfgId, climbSt, pDeadline, rng)) {
                                 if (tryCommit(climbSt, outBestN + 1, "HFPR-BlockStrategy-PeriodicMotif")) {
                                     stats.blockStrategyN = std::max(stats.blockStrategyN, outBestN);
                                     continue;
@@ -192,8 +197,10 @@ public:
                             }
                             break;
                         }
+                        continue;
                     }
                 }
+                failsAtTarget++;
             }
         }
 
@@ -1291,9 +1298,21 @@ private:
         double maxArea = prob.pieces[ordered[0]].area;
 
         std::vector<int> heavy;
+        std::vector<bool> isSelfNester(K, false);
         for (int ti : ordered) {
-            if (isMajorType[ti] && !prob.pieces[ti].isCircle && prob.pieces[ti].area >= 0.12 * maxArea) {
+            if (prob.pieces[ti].isCircle) continue;
+            if (isMajorType[ti] && prob.pieces[ti].area >= 0.12 * maxArea) {
                 heavy.push_back(ti);
+            } else if (prob.pieces[ti].area * prob.pieces[ti].quantity >= 0.02 * prob.setArea) {
+                // Detect high-concavity / crescent / collar pieces that gain >= 35% width via periodic spoon-nesting!
+                double bestRatio = 1.0;
+                for (const auto& um : getUnitMotifs(ti)) {
+                    if (um.w > 1.0) bestRatio = std::min(bestRatio, um.step / um.w);
+                }
+                if (bestRatio < 0.65) {
+                    heavy.push_back(ti);
+                    isSelfNester[ti] = true;
+                }
             }
         }
         if (heavy.empty()) return false;
@@ -1315,10 +1334,12 @@ private:
             if (remCount[a] <= 0) continue;
 
             std::vector<int> partners;
-            for (int b : heavy) {
-                if (b != a && remCount[b] > 0) {
-                    partners.push_back(b);
-                    if ((int)partners.size() >= 3) break;
+            if (!isSelfNester[a]) {
+                for (int b : heavy) {
+                    if (b != a && !isSelfNester[b] && remCount[b] > 0) {
+                        partners.push_back(b);
+                        if ((int)partners.size() >= 3) break;
+                    }
                 }
             }
 
@@ -1349,7 +1370,9 @@ private:
                 for (const Motif* mp : pool) {
                     if (expired()) return false;
                     const Motif& m = *mp;
-                    int maxRep = cap;
+                    // Allow long unbroken spoon-nesting runs for high-concavity motifs (step < 0.65 * w)!
+                    int effCap = (m.step < 0.65 * m.w) ? std::max(cap, (int)std::floor(400.0 / std::max(1.0, m.step))) : cap;
+                    int maxRep = effCap;
                     for (const auto& kv : m.need) {
                         maxRep = std::min(maxRep, remCount[kv.first] / kv.second);
                     }

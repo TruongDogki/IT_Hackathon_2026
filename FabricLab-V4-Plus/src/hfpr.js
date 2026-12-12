@@ -979,7 +979,18 @@ function createHFPR(d, types, api, deadline, initialSeed = 1) {
     if (periodicTried.has(sig)) return null
     periodicTried.add(sig)
 
-    const heavy = orderedByArea.filter(t => majorSet.has(t) && !t.radius && t.area >= orderedByArea[0].area * 0.12)
+    const heavy = []
+    const selfNesters = new Set()
+    for (const t of orderedByArea) {
+      if (t.radius) continue
+      if (majorSet.has(t) && t.area >= orderedByArea[0].area * 0.12) {
+        heavy.push(t)
+      } else if (t.area * t.quantity >= 0.02 * setArea) {
+        let bestRatio = 1
+        for (const um of unitMotifs(t)) if (um.w > 1) bestRatio = Math.min(bestRatio, um.step / um.w)
+        if (bestRatio < 0.65) { heavy.push(t); selfNesters.add(t) }
+      }
+    }
     if (!heavy.length) return null
     if (iteration % 3 === 2) heavy.reverse()
 
@@ -992,7 +1003,7 @@ function createHFPR(d, types, api, deadline, initialSeed = 1) {
     for (const a of heavy) {
       if (pExp()) return null
       if ((count.get(a) || 0) <= 0) continue
-      const partners = heavy.filter(b => b !== a && (count.get(b) || 0) > 0).slice(0, 3)
+      const partners = selfNesters.has(a) ? [] : heavy.filter(b => b !== a && !selfNesters.has(b) && (count.get(b) || 0) > 0).slice(0, 3)
       const pool = [...unitMotifs(a), ...motifPatterns(a, a, null, dl)]
       for (const b of partners) {
         if (pExp()) return null
@@ -1006,7 +1017,8 @@ function createHFPR(d, types, api, deadline, initialSeed = 1) {
         let win = null
         for (const m of pool) {
           if (pExp()) return null
-          let maxRep = cap
+          const effCap = m.step < 0.65 * m.w ? Math.max(cap, Math.floor(400 / Math.max(1, m.step))) : cap
+          let maxRep = effCap
           for (const [t, n] of m.need) maxRep = Math.min(maxRep, Math.floor((count.get(t) || 0) / n))
           if (maxRep <= 0) continue
           const ns = m.left.length
@@ -1795,30 +1807,37 @@ function createHFPR(d, types, api, deadline, initialSeed = 1) {
       if (blk.n > bestN && blk.st) tryCommit(blk.st, blk.n, 'hfpr_block')
     }
 
-    // Sub-mode C: Block Strategy — Periodic Lane Motif Tiling (AA/AB/BA/ABA/BAB) + Constraint Compaction
+    // Sub-mode C: Block Strategy — Periodic Lane Motif Tiling (AA/AB/BA/ABA/BAB + Concave Spoon-Nesting!)
     const hasCircles = types.some(t => t.radius)
     let periodicTrial = 0
     if (!hasCircles && upper <= 120 && !expired() && bestN < upper) {
       const totalMs = Math.max(500, deadline - startTime)
-      const pBudgetMs = Math.min(2000, Math.floor(totalMs * 0.38))
+      const pBudgetMs = Math.min(6000, Math.floor(totalMs * 0.38))
       const pDeadline = Math.min(deadline, performance.now() + pBudgetMs)
       const jumpTarget = Math.max(bestN + 1, Math.min(upper, Math.floor(0.77 * upper)))
-      for (let iter = 0; iter < 6 && !expired() && performance.now() < pDeadline && bestN < upper; iter++) {
-        const targetN = iter === 0 ? jumpTarget : (bestN + 1)
+      let failsAtTarget = 0, jumped = false
+      while (failsAtTarget < 6 && !expired() && performance.now() < pDeadline && bestN < upper) {
+        const targetN = !jumped ? jumpTarget : (bestN + 1)
+        jumped = true
         if (targetN > upper) break
-        const pSt = runPeriodicMotifTrial(targetN, periodicTrial++, pDeadline)
+        const cfgId = periodicTrial % 12
+        periodicTrial++
+        const pSt = runPeriodicMotifTrial(targetN, cfgId, pDeadline)
         if (pSt && tryCommit(pSt, targetN, 'hfpr_block')) {
           stats.blockN = Math.max(stats.blockN, targetN)
-          const winIter = periodicTrial - 1
+          failsAtTarget = 0
           while (bestN < upper && !expired() && performance.now() < pDeadline) {
-            const climbSt = runPeriodicMotifTrial(bestN + 1, winIter, pDeadline)
+            const climbSt = runPeriodicMotifTrial(bestN + 1, cfgId, pDeadline)
             if (climbSt && tryCommit(climbSt, bestN + 1, 'hfpr_block')) {
               stats.blockN = Math.max(stats.blockN, bestN)
               continue
             }
             break
           }
+          maybePing()
+          continue
         }
+        failsAtTarget++
         maybePing()
       }
     }

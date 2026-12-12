@@ -34,13 +34,20 @@ static std::vector<std::filesystem::path> getArgs(int argc, char** argv) {
 int main(int argc, char** argv) {
     auto args = getArgs(argc, argv);
     if (args.size() < 3) {
-        std::cerr << "Usage: hfpr_solver <input.json> <output.json> [time_sec=5] [--seed S] [--svg out.svg] [--trace]\n";
+        std::cerr << "Usage: hfpr_solver <input.json> <output.json> [time_sec] [--time|-t SEC] [--seed S] [--svg out.svg] [--trace]\n"
+                  << "  Default time_sec: $HFPR_TIME env var if set, otherwise 5.0s\n";
         return 1;
     }
 
     std::filesystem::path inputPath = args[1];
     std::filesystem::path outputPath = args[2];
     double timeSec = 5.0;
+    if (const char* envTime = std::getenv("HFPR_TIME")) {
+        try {
+            double v = std::stod(envTime);
+            if (v > 0.0) timeSec = v;
+        } catch (...) {}
+    }
     uint32_t seed = 42;
     std::filesystem::path svgPath;
     bool trace = false;
@@ -49,6 +56,10 @@ int main(int argc, char** argv) {
         std::string arg = args[i].string();
         if (arg == "--trace") {
             trace = true;
+        } else if ((arg == "--time" || arg == "-t") && i + 1 < args.size()) {
+            timeSec = std::stod(args[++i].string());
+        } else if (arg.rfind("--time=", 0) == 0) {
+            timeSec = std::stod(arg.substr(7));
         } else if (arg == "--seed" && i + 1 < args.size()) {
             seed = (uint32_t)std::stoul(args[++i].string());
         } else if (arg == "--svg" && i + 1 < args.size()) {
@@ -56,6 +67,11 @@ int main(int argc, char** argv) {
         } else if (!arg.empty() && arg[0] != '-') {
             timeSec = std::stod(arg);
         }
+    }
+    if (!(timeSec > 0.0)) timeSec = 5.0;
+    if (trace) {
+        std::cerr << "[HFPR] time_budget=" << std::fixed << std::setprecision(1) << timeSec
+                  << "s seed=" << seed << "\n";
     }
 
     auto t0 = std::chrono::steady_clock::now();
@@ -87,6 +103,7 @@ int main(int argc, char** argv) {
               << ",\"placements\":" << placements.size()
               << ",\"wa\":" << std::setprecision(4) << wa
               << ",\"utilization\":" << std::setprecision(6) << util
+              << ",\"time_budget\":" << std::setprecision(1) << timeSec
               << ",\"elapsed\":" << std::setprecision(3) << elapsed
               << ",\"stats\":{\"block_n\":" << solver.stats.blockStrategyN
               << ",\"seeded_n\":" << solver.stats.phase1SeededN
