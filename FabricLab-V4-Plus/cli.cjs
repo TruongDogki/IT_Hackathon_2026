@@ -16,8 +16,8 @@ if(!isMainThread){
 }
 
 function run(input,seconds=110,mode='v4plus',start=performance.now(),seed=1){
-  if(!Number.isSafeInteger(seed)||seed<1||!Number.isFinite(seconds)||seconds<=0||seconds>110||!['hybrid','contour','v3','v3plus','v4','v4plus'].includes(mode))
-    throw Error('Chọn thời gian tìm kiếm trong (0,110] giây và v4plus, v4, v3plus, v3, hybrid hoặc contour')
+  if(!Number.isSafeInteger(seed)||seed<1||!Number.isFinite(seconds)||seconds<=0||seconds>110||!['hfpr','hybrid','contour','v3','v3plus','v4','v4plus'].includes(mode))
+    throw Error('Chọn thời gian tìm kiếm trong (0,110] giây và hfpr, v4plus, v4, v3plus, v3, hybrid hoặc contour')
   const types=prepare(input)
   const area=types.reduce((s,t)=>s+t.area*t.quantity,0)
   return new Promise((resolve,reject)=>{
@@ -53,7 +53,7 @@ function inspect(input,solution){
 }
 async function main(){
   const [cmd,file,out='-',sec='110',mode='v4plus',seed='1']=process.argv.slice(2)
-  if(!file||!['solve','check','batch'].includes(cmd))throw Error('node cli.cjs solve input.json output.json [seconds] [v4plus|v4|v3plus|v3|hybrid|contour] | check input.json output.json | batch inputDir newOutputDir [seconds] [mode]')
+  if(!file||!['solve','check','batch'].includes(cmd))throw Error('node cli.cjs solve input.json output.json [seconds] [hfpr|v4plus|v4|v3plus|v3|hybrid|contour] | check input.json output.json | batch inputDir newOutputDir [seconds] [mode]')
   if(cmd==='check')return console.log(JSON.stringify(inspect(read(file),read(out))))
   const batch=cmd==='batch'
   const files=batch?fs.readdirSync(file).filter(f=>f.endsWith('.json')).sort():[file]

@@ -223,6 +223,11 @@ async function solve(d,seconds,emit=()=>{},mode="v3",initialSeed=1){
   if(!Number.isFinite(upper)||!Number.isFinite(A))throw Error('Diện tích không hợp lệ')
   const limit=Math.min(upper,Math.floor(10000/qty))
   const deadline=start+Math.min(110,seconds)*1000
+  if(mode==='hfpr'){
+    const hfpr=(typeof module==='undefined'?createHFPR:require('./hfpr.js'))(
+      d,types,{orientations,variants,output,check},deadline,initialSeed)
+    return hfpr.run(emit,start)
+  }
   const enhanced=mode==='v4plus'
   const {stats,improve}=createRepair(d,deadline,enhanced)
   types.forEach((t,i)=>orientations(t).forEach((v,j)=>v.uid=16*i+j))

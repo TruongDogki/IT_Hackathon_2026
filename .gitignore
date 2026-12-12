@@ -1,8 +1,8 @@
 # Solver & benchmark generated outputs
 outputs/
-FabricLab-V4/results/**/*.json
-FabricLab-V4/ket-qua-*/
-FabricLab-V4/output-*.json
+FabricLab-V4-Plus/run-*/
+FabricLab-V4-Plus/ket-qua-*/
+FabricLab-V4-Plus/output-*.json
 
 # Compiled C++ binaries & build artifacts
 bin/
