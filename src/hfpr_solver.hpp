@@ -4,9 +4,11 @@
 #include "slab_index.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -107,15 +109,33 @@ public:
         buildSamePairs(false);
     }
 
-    std::vector<PlacementOut> solve(double timeBudgetSec, int& outBestN, uint32_t seed = 42) {
+    using GainCallback = std::function<void(int, const std::string&, const std::vector<PlacementOut>&, const HFPRStats&, double)>;
+    using ProgressCallback = std::function<void(int, const HFPRStats&, double)>;
+
+    std::vector<PlacementOut> solve(double timeBudgetSec, int& outBestN, uint32_t seed = 42,
+                                    const GainCallback& onGain = nullptr,
+                                    const ProgressCallback& onProgress = nullptr,
+                                    std::atomic<bool>* cancelFlag = nullptr) {
         using Clock = std::chrono::steady_clock;
         auto startTime = Clock::now();
         double safeBudget = std::max(0.1, std::min(3600.0, timeBudgetSec));
         Clock::time_point deadline = startTime + std::chrono::milliseconds((long long)(safeBudget * 1000.0));
 
-        auto expired = [&]() { return Clock::now() >= deadline; };
+        auto expired = [&]() {
+            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return true;
+            return Clock::now() >= deadline;
+        };
         auto elapsedSec = [&]() {
             return std::chrono::duration<double>(Clock::now() - startTime).count();
+        };
+        double lastProgressSec = 0.0;
+        auto maybeProgress = [&](int attempt) {
+            if (!onProgress) return;
+            double now = elapsedSec();
+            if (now - lastProgressSec >= 0.25) {
+                lastProgressSec = now;
+                onProgress(attempt, stats, now);
+            }
         };
 
         outBestN = 0;
@@ -148,6 +168,9 @@ public:
                           << " util=" << std::setprecision(2) << util << "% WA=" << std::setprecision(1) << wa
                           << " via " << tag << "\n";
             }
+            if (onGain) {
+                onGain(n, std::string(tag), bestPlacements, stats, elapsedSec());
+            }
             return true;
         };
 
@@ -175,7 +198,7 @@ public:
             int jumpTarget = std::max(outBestN + 1, std::min(prob.upperBound, (int)std::floor(0.77 * prob.upperBound)));
             int failsAtTarget = 0;
             bool jumped = false;
-            while (failsAtTarget < 6 && !expired() && Clock::now() < pDeadline && outBestN < prob.upperBound) {
+            while (failsAtTarget < 12 && !expired() && Clock::now() < pDeadline && outBestN < prob.upperBound) {
                 int targetN = (!jumped) ? jumpTarget : (outBestN + 1);
                 jumped = true;
                 if (targetN > prob.upperBound) break;
@@ -201,6 +224,7 @@ public:
                     }
                 }
                 failsAtTarget++;
+                maybeProgress(periodicTrial);
             }
         }
 
@@ -405,6 +429,7 @@ public:
                 }
             }
             passIdx++;
+            maybeProgress(periodicTrial + passIdx);
         }
 
         return bestPlacements;
@@ -1188,8 +1213,17 @@ private:
                 if (mnH < 0.56 * mxH) continue;
                 int delta = (int)std::lround((u.h - v.h) / SLAB_PITCH);
                 int shift = std::max(1, (int)std::lround(mnH * 0.08 / SLAB_PITCH));
-                int dys[5] = {0, delta, delta / 2, shift, -shift};
-                for (int di = 0; di < 5; ++di) {
+                int dys[9] = {0, delta, delta / 2, shift, -shift, 0, 0, 0, 0};
+                int nDys = 5;
+                // For same-type pairs (AA), also test half-height vertical interlocking (±45%, ±60% of h)
+                // so tapered horizontal panels (e.g. nose-to-tail 0°+180°) tuck together into ~1.55x height!
+                if (a == b && c < 0) {
+                    int s45 = std::max(shift + 1, (int)std::lround(mnH * 0.45 / SLAB_PITCH));
+                    int s60 = std::max(s45 + 1, (int)std::lround(mnH * 0.60 / SLAB_PITCH));
+                    dys[nDys++] = s45; dys[nDys++] = -s45;
+                    dys[nDys++] = s60; dys[nDys++] = -s60;
+                }
+                for (int di = 0; di < nDys; ++di) {
                     bool seenDy = false;
                     for (int pj = 0; pj < di; ++pj) if (dys[pj] == dys[di]) { seenDy = true; break; }
                     if (seenDy) continue;
