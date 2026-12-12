@@ -1,0 +1,102 @@
+#include "geometry.hpp"
+#include "hfpr_solver.hpp"
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
+static std::vector<std::filesystem::path> getArgs(int argc, char** argv) {
+    std::vector<std::filesystem::path> res;
+#ifdef _WIN32
+    int wargc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv) {
+        res.reserve(wargc);
+        for (int i = 0; i < wargc; ++i) res.emplace_back(wargv[i]);
+        LocalFree(wargv);
+        return res;
+    }
+#endif
+    res.reserve(argc);
+    for (int i = 0; i < argc; ++i) res.emplace_back(argv[i]);
+    return res;
+}
+
+int main(int argc, char** argv) {
+    auto args = getArgs(argc, argv);
+    if (args.size() < 3) {
+        std::cerr << "Usage: hfpr_solver <input.json> <output.json> [time_sec=5] [--seed S] [--svg out.svg] [--trace]\n";
+        return 1;
+    }
+
+    std::filesystem::path inputPath = args[1];
+    std::filesystem::path outputPath = args[2];
+    double timeSec = 5.0;
+    uint32_t seed = 42;
+    std::filesystem::path svgPath;
+    bool trace = false;
+
+    for (size_t i = 3; i < args.size(); ++i) {
+        std::string arg = args[i].string();
+        if (arg == "--trace") {
+            trace = true;
+        } else if (arg == "--seed" && i + 1 < args.size()) {
+            seed = (uint32_t)std::stoul(args[++i].string());
+        } else if (arg == "--svg" && i + 1 < args.size()) {
+            svgPath = args[++i];
+        } else if (!arg.empty() && arg[0] != '-') {
+            timeSec = std::stod(arg);
+        }
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    hfpr::Problem prob = hfpr::loadProblem(inputPath);
+    hfpr::HFPRSolver solver(prob, trace);
+
+    int bestN = 0;
+    auto placements = solver.solve(timeSec, bestN, seed);
+    bool valid = hfpr::verifySolution(prob, placements, bestN);
+    if (!valid) {
+        std::cerr << "INTERNAL ERROR: verification failed, falling back to empty layout\n";
+        placements.clear();
+        bestN = 0;
+    }
+
+    hfpr::writeSolutionJson(outputPath, prob, placements);
+    if (!svgPath.empty()) {
+        hfpr::writeSolutionSvg(svgPath, prob, placements);
+    }
+
+    double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    double wa = (double)prob.L * prob.W - bestN * prob.setArea;
+    double util = (prob.L > 0 && prob.W > 0) ? (bestN * prob.setArea) / ((double)prob.L * prob.W) : 0.0;
+
+    std::cout << std::fixed
+              << "{\"valid\":" << (valid ? "true" : "false")
+              << ",\"n\":" << bestN
+              << ",\"upper\":" << prob.upperBound
+              << ",\"placements\":" << placements.size()
+              << ",\"wa\":" << std::setprecision(4) << wa
+              << ",\"utilization\":" << std::setprecision(6) << util
+              << ",\"elapsed\":" << std::setprecision(3) << elapsed
+              << ",\"stats\":{\"seeded_n\":" << solver.stats.phase1SeededN
+              << ",\"evictions\":" << solver.stats.evictions
+              << ",\"rearrange\":" << solver.stats.rearrangePasses
+              << ",\"compactions\":" << solver.stats.compactionMoves
+              << ",\"upward_probes\":" << solver.stats.upwardProbes
+              << ",\"upward_gains\":" << solver.stats.upwardGains
+              << ",\"pairs\":" << solver.stats.pairPlacements
+              << ",\"restarts\":" << solver.stats.globalRestarts
+              << ",\"alns_rounds\":" << solver.stats.alnsRounds
+              << "}}\n";
+    return 0;
+}
