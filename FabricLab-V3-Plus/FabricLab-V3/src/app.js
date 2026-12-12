@@ -1,0 +1,336 @@
+const $=id=>document.getElementById(id)
+const palette=['#227d82','#498bc4','#e5974d','#b67391','#89ad66','#209d89','#9a83cc','#df745a','#d4b44e','#58699e','#91bcca','#bd965f','#62886c','#c86b71','#648998','#867c61']
+const fmt=(n,d=0)=>n.toLocaleString('vi-VN',{minimumFractionDigits:d,maximumFractionDigits:d})
+let pairMode=false
+function views(t){
+  if(t.radius)return t.variants
+  return t.views??=FabricSolver.orientations(t).concat(FabricSolver.variants(t,[-.5,.5,-.1,.1,-3,3,-6,6,-9,9].flatMap(delta=>
+    t.variants.map(v=>v.angle+delta*Math.PI/180))))
+}
+let worker,input,types,qty,timeline=[],selected=0,filter=null,playback=false,tick,follow=true,seconds
+const url=URL.createObjectURL(new Blob([workerSource],{type:'text/javascript'}))
+const current=()=>timeline[selected]
+function pause(){clearInterval(tick);$('play').textContent='▶ Phát';tick=null}
+function stop(){
+  worker?.terminate();worker=null
+  $('run').textContent='▶ Chạy lại'
+  $('mode').disabled=$('budget').disabled=false
+}
+function status(message,error=false){
+  $('status').textContent=message
+  $('status').className=error?'error':''
+}
+function clearView(){
+  pairMode=false;$('pairs').hidden=true;$('pairnote').hidden=true;stop();pause();timeline=[];selected=0;filter=null;follow=true;playback=false
+  $('playback').hidden=true;$('steps').textContent='▷ Xem từng bước'
+  $('valid').hidden=true;$('progress').value=0
+  for(const id of ['count','util','upper','pieces','delta','waste','qty','timer','desc'])$(id).textContent='—'
+  for(const id of ['download','steps','first','last'])$(id).disabled=true
+  for(const id of ['legend','fabric','history'])$(id).replaceChildren()
+}
+const methods={hfpr_anchor:'HFPR · Neo bộ đầu',hfpr:'HFPR · Phân tầng & Thu hồi',hfpr_diag:'HFPR · Xếp chéo & Thu hồi',hfpr_expand:'HFPR · Rearrange + Mở rộng',diagonal:'V3+ · Xếp chéo',v3:'V3 · Beam + chèn',imported:'Tệp đã kiểm tra',base:'Xếp hàng',contour:'Đường viền',holes:'Lấp hốc',alns:'Sửa vùng'}
+function updateStats(s){
+  $('learning').hidden=$('mode').value==='contour'
+  $('pipeline').hidden=s.beam===undefined
+  if(s.hfpr){
+    const stages={'Gieo khung P1':s.seeded,'Thu hồi biên':s.evictions,'Lần Rearrange':s.rearrange,'Tăng bộ ngược':s.upwardGains,'Cặp lồng nhau':s.pairUses,'Mảnh đã nén':s.compacted}
+    $('stages').replaceChildren(...Object.entries(stages).map(([key,n])=>{
+      const box=document.createElement('div'),num=document.createElement('strong')
+      num.textContent=fmt(n);box.append(key,num);return box
+    }))
+    const miss=Object.entries(s.missing).map(([id,n])=>id+' × '+n).join(' · ')
+    $('blocked').textContent=miss?'Pha 4 HFPR đang tìm cách chèn thêm +1 bộ — còn thiếu: '+miss:'HFPR đang chạy các pha Gieo khung → Thu hồi biên phải → Rearrange → Thăm dò tăng bộ.'
+  }else if(s.beam!==undefined){
+    const stages={'Cấu hình cặp':s.pairs,'Nhánh đã xét':s.beam,'Lần dựng / sửa':s.restarts,'Lượt SA đi lùi':s.uphill,'Mảnh đã nén':s.compacted}
+    $('stages').replaceChildren(...Object.entries(stages).map(([key,n])=>{
+      const box=document.createElement('div'),num=document.createElement('strong')
+      num.textContent=fmt(n);box.append(key,num);return box
+    }))
+    const miss=Object.entries(s.missing).map(([id,n])=>id+' × '+n).join(' · ')
+    $('blocked').textContent=miss?'Lần dựng V3 gần nhất còn thiếu trước khi sửa — '+miss:'Đang theo dõi các mảnh thiếu khi tăng mục tiêu số bộ.'
+  }
+  $('counters').textContent=fmt(s.insertions)+' lượt chèn thành công · '+fmt(s.rounds)+' vòng sửa · '+fmt(s.accepted)+' lần giữ thay đổi'
+  $('arms').replaceChildren(...s.arms.map(a=>{
+    const el=document.createElement('span')
+    el.className='ok'
+    el.textContent=a.name+' · '+a.count+' lần'+(a.count?' · thưởng TB '+fmt(100*a.reward/a.count,1)+'%':'')
+    return el
+  }))
+  $('policy').textContent=(s.rounds?'UCB1 ưu tiên cách tháo giúp giảm diện tích còn thiếu, đồng thời thử cách ít dùng.':'Solver thử lấp hốc trước khi tháo một cụm mảnh.')+' Đã dùng lại '+fmt(s.hits)+ ' lần tính hình học đã lưu. Thống kê gồm cả nhánh bị loại.'
+}
+function start(){
+  clearView()
+  $('learning').hidden=true
+  try{
+    types=FabricSolver.prepare(input)
+    qty=types.reduce((s,t)=>s+t.quantity,0)
+    if(qty>40||types.some(t=>t.vertices?.length>256))throw Error('Vượt giới hạn mảnh hoặc đỉnh')
+    seconds=Number($('budget').value)
+    $('size').textContent=fmt(input.L)+' × '+fmt(input.W)+' mm'
+    $('qty').textContent=qty+' mảnh/bộ · '+types.length+' loại'
+    $('fabric').setAttribute('viewBox',[0,0,input.L,input.W].join(' '))
+    $('run').textContent='■ Dừng và giữ kết quả'
+    $('mode').disabled=$('budget').disabled=true
+    status('Đang dựng bố cục theo hàng…')
+    worker=new Worker(url)
+    worker.onerror=e=>{status(e.message||'Không chạy được solver',true);stop()}
+    worker.onmessage=({data:p})=>{
+      if(p.error){status(p.error,true);stop();return}
+      updateStats(p.stats)
+      $('timer').textContent=fmt(p.elapsed,2)+' s · '+fmt(p.attempt)+' lần thử'
+      $('progress').value=Math.min(1,p.elapsed/seconds)
+      if(p.phase==='done'){
+        $('progress').value=1
+        status('Đã lưu '+p.n+' bộ tốt nhất. '+(p.n===p.upper?'Đã đạt cận diện tích.':'Chưa tìm được cách xếp '+(p.n+1)+' bộ trong thời gian đã chọn.'))
+        stop();return
+      }
+      if(p.placements){
+        timeline.push(p)
+        if(follow)show(timeline.length-1,true)
+        else {historyButtons();$('last').className=''}
+      }
+      status('Đã có '+p.n+' bộ · Đang thử '+(p.n+1)+' bộ với '+((p.n+1)*qty)+' mảnh.')
+    }
+  }catch(e){status(e.message,true);stop();return}
+  worker.postMessage({input,seconds,mode:$('mode').value})
+}
+function historyButtons(){
+  $('history').replaceChildren(...timeline.map((p,i)=>{
+    const button=document.createElement('button')
+    button.textContent=p.n+' bộ · '+methods[p.method]
+    button.className=i===selected?'active':''
+    button.title=fmt(p.elapsed,3)+' giây'
+    button.onclick=()=>show(i)
+    return button
+  }))
+}
+function show(i,live=false){
+  pause();pairMode=false;follow=live;selected=i
+  const p=current(),gain=p.n-timeline[0].n
+  $('first').className=i===0?'active':''
+  $('last').className=i===timeline.length-1&&i>0?'active':''
+  for(const id of ['download','first','last'])$(id).disabled=false
+  $('valid').hidden=!p.validated
+  $('steps').disabled=!p.placements.length||p.method==='imported'
+  $('count').textContent=p.n
+  $('delta').textContent=gain?'+'+gain+' bộ so với mốc đầu':(p.method==='hfpr_anchor'?'Pha 1 · Neo 1 bộ đầu (Anytime)':'Mốc khởi đầu')
+  $('util').textContent=fmt(p.utilization*100,2)+'%'
+  $('waste').textContent='Thừa '+fmt((1-p.utilization)*input.L*input.W/1e6,3)+' m²'
+  $('upper').textContent=p.upper+' bộ'
+  $('pieces').textContent=fmt(p.placements.length)
+  $('method').textContent=i?methods[p.method]+' · Từ '+(p.n-1)+' lên '+p.n+' bộ':'Bước đầu · Xếp theo hàng'
+  $('desc').textContent=i?'Mục tiêu là xếp đủ '+p.n*qty+' mảnh. Solver dựng lại theo đường viền, thử bốn hướng xoay và lưu khi đủ bộ. Mốc này tiết kiệm '+fmt((p.utilization-timeline[0].utilization)*input.L*input.W/1e6,3)+' m² so với xếp hàng.':'Mỗi mảnh nằm trong một hộp chữ nhật. Solver ghép các hộp theo hàng với khe 1,001 mm. Các phần lõm nằm trong hộp vẫn còn trống.'
+  if(p.method==='holes'||p.method==='alns'){
+    const count=p.trace.filter(a=>a.hole).length
+    $('desc').textContent='Trong '+p.placements.length+' mảnh có '+count+' mảnh được chèn bằng cách tìm khoảng trống ngoài và trong đường biên. Chọn “Xem từng bước” để đến lần chèn đầu tiên.'
+  }
+  const counts=new Map()
+  for(const tr of p.trace)if(tr.pair)counts.set(tr.pair,(counts.get(tr.pair)||0)+1)
+  p.groups=new Set([...counts.keys()].filter(k=>counts.get(k)===2))
+  $('pairs').hidden=p.groups.size===0
+  if(p.method==='hfpr_anchor'){
+    $('desc').textContent='Pha 1 HFPR: Đã gieo khung mảnh lớn nhất và neo thành công bộ hoàn chỉnh đầu tiên để đảm bảo có nghiệm hợp lệ sớm (Anytime).'
+  }
+  if(['hfpr','hfpr_diag','hfpr_expand'].includes(p.method)){
+    const hCount=p.trace.filter(a=>a.hole).length
+    $('desc').textContent=(p.method==='hfpr_expand'
+      ?'Pha 4 HFPR (Global Rearrange + ALNS mở rộng): đã chèn thành công thêm bộ hoàn chỉnh mới vào trạng thái sống. '
+      :p.method==='hfpr_diag'
+      ?'HFPR xếp chéo (±3°, ±6°, ±9°) kết hợp thu hồi biên phải và tái sắp xếp. '
+      :'HFPR (Gieo P1 → Cân bằng từng tầng → Thu hồi biên phải → Rearrange & thăm dò n+1). ')
+      +'Giữ '+p.groups.size+' cặp lồng nhau và '+hCount+' mảnh chèn vào khe trống.'
+  }
+  if(['diagonal','v3'].includes(p.method)){
+    $('desc').textContent='Sau khi xét các nhánh, solver giữ '+p.groups.size+' cặp nguyên vẹn và '+p.trace.filter(a=>a.hole).length+' mảnh chèn riêng. Các cặp có thể được tách khi sửa vùng.'
+  }
+  if(p.method==='diagonal'){
+    const tilted=p.trace.filter(t=>Math.abs(t.angle/90-Math.round(t.angle/90))>1e-6).length
+    const first=new Map()
+    let mixed=0
+    p.trace.forEach((tr,j)=>{
+      if(!p.groups.has(tr.pair))return
+      const type=p.placements[j].piece_id
+      if(first.has(tr.pair)&&first.get(tr.pair)!==type)mixed++
+      first.set(tr.pair,type)
+    })
+    $('desc').textContent=tilted+' mảnh xoay chéo · '+p.groups.size+' cặp, trong đó '+mixed+' cặp khác loại. Các dải dài và mảnh nhỏ được chèn sau khi dựng cụm chính.'
+  }
+  if(p.method==='imported'){
+    $('delta').textContent='Từ tệp kết quả'
+    $('method').textContent='Kiểm tra tọa độ đầu ra'
+    $('desc').textContent='Các mảnh khớp dữ liệu đang chọn, đủ số lượng, nằm trong vải và giữ khe 1 mm theo bộ kiểm tra nội bộ. Tệp này chỉ lưu tọa độ cuối.'
+    $('first').disabled=$('last').disabled=true
+    $('first').className=''
+  }
+  $('seek').max=p.placements.length
+  $('seek').value=p.method==='diagonal'?(p.trace.findIndex(t=>Math.abs(t.angle%90)>1e-6)+1||1):['diagonal','v3'].includes(p.method)&&p.groups.size?2:p.trace.findIndex(a=>a.hole)+1||Math.min(12,p.placements.length)
+  if(!p.placements.length)playback=false
+  historyButtons();render()
+}
+function render(preview=null){
+  const p=current(),svg=$('fabric'),index=playback?Number($('seek').value)-1:p.placements.length-1
+  $('steps').textContent=playback?'Đóng từng bước':'▷ Xem từng bước'
+  $('playback').hidden=!playback
+  $('pairnote').hidden=!pairMode
+  $('pairnote').textContent=p.groups.size+' cặp được giữ. Hai mảnh cùng cặp có chung màu và đường nối tâm hộp. Các mảnh rời được làm mờ.'
+  $('pairs').className=pairMode?'active':''
+  const centers=new Map()
+  const group=document.createElementNS(svg.namespaceURI,'g')
+  group.setAttribute('transform','translate(0 '+input.W+') scale(1 -1)')
+  const node=(tag,attrs)=>{
+    const e=document.createElementNS(svg.namespaceURI,tag)
+    for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v)
+    group.append(e);return e
+  }
+  const edge=new Float64Array(Math.ceil(input.W/2)+3)
+  for(let i=0;i<=index;i++){
+    const a=p.placements[i],j=types.findIndex(t=>t.id===a.piece_id),t=types[j],focus=playback&&i===index
+    if(playback&&i<index&&p.trace.length){
+      const tr=p.trace[i],v=views(t)[tr.slot],{right}=v.profile??=FabricSolver.profile(t,v)
+      for(let r=0;r<right.length;r++)edge[tr.row+r]=Math.max(edge[tr.row+r],tr.x+right[r])
+    }
+    if(playback&&!p.trace.length){
+      const xs=a.center?[a.center[0]-t.radius,a.center[0]+t.radius]:a.vertices.map(q=>q[0])
+      const ys=a.center?[a.center[1]-t.radius,a.center[1]+t.radius]:a.vertices.map(q=>q[1])
+      node('rect',{x:Math.min(...xs),y:Math.min(...ys),width:Math.max(...xs)-Math.min(...xs),height:Math.max(...ys)-Math.min(...ys),fill:'#c4d0cf',stroke:'#4d686a','stroke-width':2})
+    }
+    if(focus&&p.trace.length)node('polyline',{points:Array.from(edge,(x,k)=>x+','+(k*2-2)).join(' '),fill:'none',stroke:'#192e50','stroke-width':7})
+    const el=a.center?node('circle',{cx:a.center[0],cy:a.center[1],r:t.radius}):node('polygon',{points:a.vertices.map(q=>q.join(',')).join(' ')})
+    el.setAttribute('fill',focus?'#ff9829':palette[j%palette.length])
+    el.setAttribute('stroke',focus?'#a63909':'#173c4455')
+    el.setAttribute('stroke-width',focus?6:1)
+    el.setAttribute('opacity',playback?(focus?1:.5):filter===null||filter===j?1:.1)
+    const title=document.createElementNS(svg.namespaceURI,'title')
+    title.textContent=a.piece_id+' · Bộ '+a.set_id
+    el.append(title)
+    if(pairMode){
+      const tr=p.trace[i]
+      if(!p.groups.has(tr?.pair)){el.setAttribute('opacity',.1);continue}
+      el.setAttribute('fill',palette[tr.pair%palette.length])
+      const v=views(t)[tr.slot],center=[tr.x+v.w/2,tr.row*2+v.h/2]
+      const other=centers.get(tr.pair)
+      title.textContent+=' · Cặp '+tr.pair
+      if(other){
+        node('line',{x1:center[0],y1:center[1],x2:other[0],y2:other[1],stroke:'#153034','stroke-width':5})
+        for(const [cx,cy] of [center,other])node('circle',{cx,cy,r:8,fill:'#fff',stroke:'#153034','stroke-width':3})
+      }else centers.set(tr.pair,center)
+    }
+  }
+  const chosen=p.trace[index]
+  if(playback&&preview!==null&&preview!==chosen.slot){
+    const t=types.find(t=>t.id===p.placements[index].piece_id)
+    const v=views(t)[preview],alt=chosen.choices[preview]
+    const c=Math.cos(v.angle),s=Math.sin(v.angle)
+    node('polygon',{points:t.vertices.map(([x,y])=>[alt.x-v.minx+c*x-s*y,alt.y-v.miny+s*x+c*y].join(',')).join(' '),
+      fill:'#9056cc40',stroke:'#6821a6','stroke-width':6,'stroke-dasharray':'13 6'})
+  }
+  svg.replaceChildren(group)
+  $('legend').replaceChildren(...types.map((t,j)=>{
+    const button=document.createElement('button'),swatch=document.createElement('i')
+    swatch.style.background=palette[j%palette.length]
+    button.append(swatch,t.id+' × '+t.quantity)
+    button.className=filter===j?'active':''
+    button.onclick=()=>{pause();pairMode=false;playback=false;filter=filter===j?null:j;render()}
+    return button
+  }))
+  if(!playback)return
+  const tr=p.trace[index],id=p.placements[index].piece_id
+  $('position').textContent='Mảnh '+(index+1)+' / '+p.placements.length
+  $('why').textContent=tr?'Đường xanh đậm là mép đã chiếm trước khi đặt '+id+'. Mảnh cam được đặt ở góc '+tr.angle+'° với điểm thấp nhất.':'Hộp xám là diện tích dành riêng cho mỗi mảnh. Mảnh cam '+id+' được đưa vào hàng vừa nhất hoặc mở hàng mới.'
+  $('angles').replaceChildren()
+  if(tr)for(const [slot,v] of views(types.find(t=>t.id===id)).slice(0,tr.choices.length).entries()){
+    const angle=fmt(v.angle*180/Math.PI,2)
+    const chip=document.createElement('button'),cost=tr.choices[slot]?.cost
+    chip.disabled=!Number.isFinite(cost)
+    chip.onclick=()=>{pause();render(slot===preview?null:slot)}
+    if(preview===slot)chip.style.borderColor='#6821a6'
+    chip.textContent=angle+'° · '+(Number.isFinite(cost)?fmt(cost,2):'không vừa')
+    chip.className=slot===tr.slot?'ok':'muted'
+    $('angles').append(chip)
+  }
+  if(['diagonal','v3'].includes(p.method)&&tr&&!tr.hole)$('why').textContent=id+' · '+fmt(tr.angle,2)+'° · '+(p.groups.has(tr.pair)?'Cặp '+tr.pair:'Mảnh đơn')+'. Nhánh được giữ sau khi xét độ khít, mép phải và các khe trống.'
+  if(tr?.hole)$('why').textContent='Mảnh cam '+id+' được chèn tại góc '+fmt(tr.angle,2)+'°. Đường xanh biểu diễn mép ngoài trước bước này.'
+  if(tr&&tr.choices.length>1)$('why').textContent+=preview!==null&&preview!==tr.slot?' Viền tím cho thấy phương án '+fmt(views(types.find(t=>t.id===id))[preview].angle*180/Math.PI,2)+'° để so sánh.':' Chọn góc khác để xem vị trí thay thế.'
+  $('formula').textContent=['diagonal','v3'].includes(p.method)&&!tr.hole?'Beam Search giữ nhiều cách xếp cho các mảnh lớn. Mảnh cam thuộc bố cục cuối của nhánh được chọn.':tr?.hole?'Ở mỗi góc, solver tìm khoảng trống bên trái bằng các lát miền cấm. Điểm là tọa độ mép phải tính bằng mm. Điểm càng thấp càng tốt.':tr?'Điểm mỗi góc lấy từ vị trí tốt nhất đã thử. Solver cộng tọa độ mép phải với độ lệch so với mép trung bình nhân trọng số. Điểm thấp được ưu tiên.':'Mỗi hộp thử hướng 0° và 90°. Phần lõm trong hộp chưa được dùng để đặt mảnh khác.'
+}
+$('first').onclick=()=>show(0)
+$('last').onclick=()=>show(timeline.length-1,true)
+$('pairs').onclick=()=>{pause();follow=false;playback=false;filter=null;pairMode=!pairMode;render()}
+$('steps').onclick=()=>{pause();pairMode=false;follow=false;filter=null;playback=!playback;render()}
+$('seek').oninput=()=>{pause();render()}
+function move(step){
+  $('seek').value=Number($('seek').value)+step
+  render()
+  if($('seek').value===$('seek').max)pause()
+}
+$('back').onclick=()=>{pause();move(-1)}
+$('next').onclick=()=>{pause();move(1)}
+$('play').onclick=()=>{
+  if(tick)return pause()
+  if($('seek').value===$('seek').max)$('seek').value=1
+  $('play').textContent='Ⅱ Tạm dừng';tick=setInterval(()=>move(1),300)
+}
+$('zoom').onclick=()=>{
+  const zoom=$('fabric').style.width!=='200%'
+  $('fabric').style.width=zoom?'200%':'100%'
+  $('zoom').textContent=zoom?'Thu nhỏ':'Phóng to 2×'
+}
+$('guide').onclick=()=>$('info').showModal()
+$('close').onclick=()=>$('info').close()
+$('run').onclick=()=>{if(worker){stop();status('Đã dừng tìm kiếm. Các mốc đã kiểm tra được giữ lại.')}else start()}
+$('download').onclick=()=>{
+  const a=document.createElement('a')
+  a.href=URL.createObjectURL(new Blob([JSON.stringify({placements:current().placements})],{type:'application/json'}))
+  a.download='layout_'+current().n+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+}
+for(const id of Object.keys(samples))$('sample').add(new Option('set_'+id,id))
+$('sample').onchange=()=>{input=samples[$('sample').value];start()}
+let added=0
+$('file').onchange=async()=>{
+  const files=Array.from($('file').files)
+  if(!files.length)return
+  $('file').value=''
+  const failed=[],ids=[]
+  for(const f of files){
+    try{
+      const data=JSON.parse(await f.text())
+      const types=FabricSolver.prepare(data)
+      if(!Number.isInteger(data.L)||!Number.isInteger(data.W)||data.L>6000||data.W>1500||types.length>30||types.some(t=>t.vertices?.length>256)||types.reduce((s,t)=>s+t.quantity,0)>40)throw Error()
+      const id='upload'+(++added)
+      samples[id]=data
+      $('sample').add(new Option(added+' · '+f.name,id))
+      ids.push(id)
+    }catch{failed.push(f.name)}
+  }
+  $('filesNotice').textContent='Đã thêm '+ids.length+' bộ test trong phiên này.'+(failed.length?' Bỏ qua tệp sai định dạng hoặc vượt giới hạn đề gồm '+failed.join(', '):' Chọn tên tệp trong danh sách để chạy lại.')
+  if(ids.length){$('sample').value=ids[0];$('sample').onchange()}
+}
+$('sample').value='000009'
+$('sample').onchange()
+
+
+$('solution').onchange=async()=>{
+  const f=$('solution').files[0]
+  if(!f)return
+  $('solution').value=''
+  const source=input
+  try{
+    const p=JSON.parse(await f.text()).placements
+    if(input!==source)return
+    if(!Array.isArray(p))throw Error()
+    const n=new Set(p.map(a=>a.set_id)).size
+    if(!verify(input,p,n))throw Error()
+    const area=types.reduce((sum,t)=>sum+t.area*t.quantity,0)
+    clearView()
+    $('learning').hidden=true
+    $('qty').textContent=qty+' mảnh/bộ · '+types.length+' loại'
+    timeline.push({method:'imported',n,placements:p,validated:true,elapsed:0,
+      upper:Math.floor(input.W*input.L/area),utilization:n*area/(input.W*input.L),trace:[]})
+    show(0)
+    status('Tệp '+f.name+' đạt kiểm tra nội bộ cho '+$('sample').selectedOptions[0].text+'.')
+  }catch{
+    $('filesNotice').textContent='Không thể xác nhận '+f.name+'. Kiểm tra bộ đầu vào, số lượng, tọa độ, phép xoay và khe giữa các mảnh.'
+  }
+}
+
+
