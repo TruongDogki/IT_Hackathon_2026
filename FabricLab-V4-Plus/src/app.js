@@ -3,17 +3,27 @@ const palette=['#227d82','#498bc4','#e5974d','#b67391','#89ad66','#209d89','#9a8
 const fmt=(n,d=0)=>n.toLocaleString('vi-VN',{minimumFractionDigits:d,maximumFractionDigits:d})
 let pairMode=false
 function views(t){
-  if(t.radius)return t.variants
-  return t.views??=FabricSolver.orientations(t).concat(FabricSolver.variants(t,[-.5,.5,-.1,.1,-3,3,-6,6,-9,9].flatMap(delta=>
-    t.variants.map(v=>v.angle+delta*Math.PI/180))))
+  return t.views||t.variants
 }
 let compareActive=false
-let worker,input,types,qty,timeline=[],selected=0,filter=null,playback=false,tick,follow=true,seconds
-const url=URL.createObjectURL(new Blob([workerSource],{type:'text/javascript'}))
+let activeStream=null,activeJobId=null,runSeq=0,input,types,qty,timeline=[],selected=0,filter=null,playback=false,tick,follow=true,seconds
 const current=()=>timeline[selected]
+async function apiPost(url,payload){
+  if(location.protocol==='file:')throw Error('Hãy chạy máy chủ C++ (fabric_lab.exe --serve) và mở http://127.0.0.1:8080/')
+  const res=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
+  const data=await res.json()
+  if(!res.ok)throw Error(data.error||'Lỗi máy chủ C++')
+  return data
+}
 function pause(){clearInterval(tick);$('play').textContent='▶ Phát';tick=null}
 function stop(){
-  worker?.terminate();worker=null;compareActive=false;setCompareLabel()
+  runSeq++
+  if(activeStream){activeStream.close();activeStream=null}
+  if(activeJobId){
+    const id=activeJobId;activeJobId=null
+    fetch('/api/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jobId:id})}).catch(()=>{})
+  }
+  compareActive=false;setCompareLabel()
   $('run').textContent='▶ Chạy lại'
   $('mode').disabled=$('budget').disabled=false
 }
@@ -59,8 +69,9 @@ function setCompareLabel(){
 }
 $('budget').onchange=setCompareLabel
 $('compare').onclick=()=>start([])
-function start(comparison=null){
+async function start(comparison=null){
   clearView()
+  const myRun=++runSeq
   $('comparison').hidden=!comparison
   if(comparison){
     compareActive=true
@@ -70,8 +81,10 @@ function start(comparison=null){
   }
   $('learning').hidden=true
   try{
-    types=FabricSolver.prepare(input)
-    qty=types.reduce((s,t)=>s+t.quantity,0)
+    const prep=await apiPost('/api/prepare',{input,checkBounds:true})
+    if(myRun!==runSeq)return
+    types=prep.types
+    qty=prep.totalQty
     if(qty>40||types.some(t=>t.vertices?.length>256))throw Error('Vượt giới hạn mảnh hoặc đỉnh')
     seconds=Number($('budget').value)
     $('size').textContent=fmt(input.L)+' × '+fmt(input.W)+' mm'
@@ -79,27 +92,43 @@ function start(comparison=null){
     $('fabric').setAttribute('viewBox',[0,0,input.L,input.W].join(' '))
     $('run').textContent='■ Dừng và giữ kết quả'
     $('mode').disabled=$('budget').disabled=true
-    status('Đang dựng bố cục theo hàng…')
-    worker=new Worker(url)
-    worker.onerror=e=>{$('comparison').hidden=true;status(e.message||'Không chạy được solver',true);stop()}
-    worker.onmessage=({data:p})=>{
-      if(p.error){$('comparison').hidden=true;status(p.error,true);stop();return}
+    status('Đang dựng bố cục theo hàng (C++ engine)…')
+    const started=await apiPost('/api/solve',{input,seconds,mode:$('mode').value,seed:1})
+    if(myRun!==runSeq){
+      fetch('/api/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jobId:started.jobId})}).catch(()=>{})
+      return
+    }
+    activeJobId=started.jobId
+    activeStream=new EventSource('/api/events?id='+encodeURIComponent(activeJobId))
+    activeStream.onerror=()=>{
+      if(!activeStream)return
+      $('comparison').hidden=true;status('Không kết nối được C++ solver',true);stop()
+    }
+    activeStream.onmessage=({data})=>{
+      const p=JSON.parse(data)
+      if(p.error){
+        if(activeStream){activeStream.close();activeStream=null}
+        activeJobId=null;$('comparison').hidden=true;status(p.error,true);stop();return
+      }
       updateStats(p.stats)
       $('timer').textContent=fmt(p.elapsed,2)+' s · '+fmt(p.attempt)+' lần thử'
       $('progress').value=Math.min(1,p.elapsed/seconds)
       if(p.phase==='done'){
+        if(activeStream){activeStream.close();activeStream=null}
+        activeJobId=null
         $('progress').value=1
         status('Đã lưu '+p.n+' bộ tốt nhất. '+(p.n===p.upper?'Đã đạt cận diện tích.':'Chưa tìm được cách xếp '+(p.n+1)+' bộ trong thời gian đã chọn.'))
+        const wasCompare=comparison
         stop()
-        if(comparison){
-          const name=comparison.length?'V4+':'V4'
+        if(wasCompare){
+          const name=wasCompare.length?'V4+':'V4'
           const label=name+'   ·   '+p.n+' bộ   ·   '+fmt(100*p.utilization,2)+'%   ·   đạt mốc sau '+fmt(timeline.at(-1).elapsed,3)+' s   ·   '+methods[p.method]
-          comparison.push({n:p.n,label,name,history:timeline,done:p,mode:$('mode').value})
-          if(comparison.length===1)return start(comparison)
-          const diff=p.n-comparison[0].n
+          wasCompare.push({n:p.n,label,name,history:timeline,done:p,mode:$('mode').value})
+          if(wasCompare.length===1)return start(wasCompare)
+          const diff=p.n-wasCompare[0].n
           const panel=$('comparison')
-          panel.textContent=comparison.map(x=>x.label).join('\n')+'\n'+(diff?'V4+ '+(diff>0?'hơn ':'ít hơn ')+Math.abs(diff)+' bộ.':'Hai chế độ bằng số bộ.')+' Ngân sách '+seconds+' giây mỗi lượt.\n'
-          const buttons=comparison.map(item=>{
+          panel.textContent=wasCompare.map(x=>x.label).join('\n')+'\n'+(diff?'V4+ '+(diff>0?'hơn ':'ít hơn ')+Math.abs(diff)+' bộ.':'Hai chế độ bằng số bộ.')+' Ngân sách '+seconds+' giây mỗi lượt.\n'
+          const buttons=wasCompare.map(item=>{
             const btn=document.createElement('button')
             btn.textContent='Xem bố cục '+item.name
             btn.onclick=()=>{
@@ -126,8 +155,7 @@ function start(comparison=null){
       }
       status('Đã có '+p.n+' bộ · Đang thử '+(p.n+1)+' bộ với '+((p.n+1)*qty)+' mảnh.')
     }
-  }catch(e){status(e.message,true);stop();return}
-  worker.postMessage({input,seconds,mode:$('mode').value})
+  }catch(e){$('comparison').hidden=true;status(e.message,true);stop();return}
 }
 function historyButtons(){
   $('history').replaceChildren(...timeline.map((p,i)=>{
@@ -223,7 +251,7 @@ function render(preview=null){
   for(let i=0;i<=index;i++){
     const a=p.placements[i],j=types.findIndex(t=>t.id===a.piece_id),t=types[j],focus=playback&&i===index
     if(playback&&i<index&&p.trace.length){
-      const tr=p.trace[i],v=views(t)[tr.slot],{right}=v.profile??=FabricSolver.profile(t,v)
+      const tr=p.trace[i],v=views(t)[tr.slot],right=v.right
       for(let r=0;r<right.length;r++)edge[tr.row+r]=Math.max(edge[tr.row+r],tr.x+right[r])
     }
     if(playback&&!p.trace.length){
@@ -318,7 +346,7 @@ $('zoom').onclick=()=>{
 }
 $('guide').onclick=()=>$('info').showModal()
 $('close').onclick=()=>$('info').close()
-$('run').onclick=()=>{if(worker){if(compareActive)$('comparison').hidden=true;stop();status('Đã dừng tìm kiếm. Các mốc đã kiểm tra được giữ lại.')}else start()}
+$('run').onclick=()=>{if(activeStream||activeJobId){if(compareActive)$('comparison').hidden=true;stop();status('Đã dừng tìm kiếm. Các mốc đã kiểm tra được giữ lại.')}else start()}
 $('download').onclick=()=>{
   const a=document.createElement('a')
   a.href=URL.createObjectURL(new Blob([JSON.stringify({placements:current().placements})],{type:'application/json'}))
@@ -335,8 +363,9 @@ $('file').onchange=async()=>{
   for(const f of files){
     try{
       const data=JSON.parse(await f.text())
-      const types=FabricSolver.prepare(data)
-      if(!Number.isInteger(data.L)||!Number.isInteger(data.W)||data.L>6000||data.W>1500||types.length>30||types.some(t=>t.vertices?.length>256)||types.reduce((s,t)=>s+t.quantity,0)>40)throw Error()
+      const prep=await apiPost('/api/prepare',{input:data,checkBounds:true})
+      const t=prep.types
+      if(!Number.isInteger(data.L)||!Number.isInteger(data.W)||data.L>6000||data.W>1500||t.length>30||t.some(x=>x.vertices?.length>256)||prep.totalQty>40)throw Error()
       const id='upload'+(++added)
       samples[id]=data
       $('sample').add(new Option(added+' · '+f.name,id))
@@ -359,15 +388,20 @@ $('solution').onchange=async()=>{
     const p=JSON.parse(await f.text()).placements
     if(input!==source)return
     if(!Array.isArray(p))throw Error()
-    const n=new Set(p.map(a=>a.set_id)).size
-    if(!verify(input,p,n))throw Error()
-    const area=types.reduce((sum,t)=>sum+t.area*t.quantity,0)
+    const chk=await apiPost('/api/verify',{input,placements:p})
+    if(input!==source)return
+    if(!chk.valid)throw Error()
+    if(!types){
+      const prep=await apiPost('/api/prepare',{input,checkBounds:false})
+      types=prep.types;qty=prep.totalQty
+    }
+    const n=chk.n
     clearView()
     $('comparison').hidden=true
     $('learning').hidden=true
     $('qty').textContent=qty+' mảnh/bộ · '+types.length+' loại'
     timeline.push({method:'imported',n,placements:p,validated:true,elapsed:0,
-      upper:Math.floor(input.W*input.L/area),utilization:n*area/(input.W*input.L),trace:[]})
+      upper:chk.upper,utilization:chk.utilization,trace:[]})
     show(0)
     status('Tệp '+f.name+' đạt kiểm tra nội bộ cho '+$('sample').selectedOptions[0].text+'.')
   }catch{
