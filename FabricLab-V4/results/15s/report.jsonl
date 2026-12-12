@@ -1,0 +1,2 @@
+{"name":"set_000009.json","mode":"v3plus","seed":1,"budget":15,"n":26,"wa":1647040.1848769998,"utilization":0.8169955350136667,"wall":15.039147100000001,"found":3.5871312,"method":"diagonal","watchdog":false}
+{"name":"set_000009.json","mode":"v4","seed":1,"budget":15,"n":26,"wa":1647040.1848769998,"utilization":0.8169955350136667,"wall":15.040242100000002,"found":3.0279801000000006,"method":"diagonal","watchdog":false,"v4":{"trials":6,"motifs":209,"mixed":21,"triples":15,"repeats":360,"shifted":0,"completed":6}}

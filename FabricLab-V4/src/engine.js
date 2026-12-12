@@ -230,9 +230,11 @@ async function solve(d,seconds,emit=()=>{},mode="v3",initialSeed=1){
   }
   const {stats,improve}=createRepair(d,deadline)
   types.forEach((t,i)=>orientations(t).forEach((v,j)=>v.uid=16*i+j))
-  const plus=mode==='v3plus'
+  const plus=mode==='v3plus'||mode==='v4'
   const v3=plus||mode==='v3'?(typeof module==='undefined'?createV3:require('./search.js'))(
     d,types,{orientations,variants},stats,deadline,initialSeed,plus):null
+  const v4=mode==='v4'?(typeof module==='undefined'?createV4:require('./v4.js'))(d,types,v3.tools,stats,deadline):null
+  let trials=0
   let builds=0,failures=0
   let incumbent=null
   let method='base'
@@ -250,11 +252,15 @@ async function solve(d,seconds,emit=()=>{},mode="v3",initialSeed=1){
   emit(snapshot('base'))
   for(let seed=initialSeed;n<limit&&performance.now()<deadline;seed++){
     attempt++
+    const firstTrial=v4&&trials===0
+    const periodic=v4&&(firstTrial||failures%5===2||method==='v4'&&!failures)
+    // Try jumping over intermediate counts. A failed jump never changes the incumbent.
+    const target=periodic&&trials===0?Math.max(n+1,Math.floor(.77*limit)):n+1
     const angled=plus&&(failures%4===1||failures===0&&method==="diagonal"||seed===initialSeed+4)
     const warm=!angled&&v3&&method==="v3"&&seed%7===0
-    const advanced=angled||warm||v3&&(seed%5===0||failures>1&&seed%3!==0)
-    const reuse=method!=="diagonal"&&mode!=='contour'&&incumbent&&seed%7===0
-    const state=advanced?{placed:v3.search(n+1,++builds,warm?incumbent:null,angled),missing:[]}:reuse?{placed:incumbent,missing:types.flatMap(t=>
+    const advanced=periodic||angled||warm||v3&&(seed%5===0||failures>1&&seed%3!==0)
+    const reuse=method!=="v4"&&method!=="diagonal"&&mode!=='contour'&&incumbent&&seed%7===0
+    const state=periodic?{placed:v4.search(target,trials++),missing:[]}:advanced?{placed:v3.search(n+1,++builds,warm?incumbent:null,angled),missing:[]}:reuse?{placed:incumbent,missing:types.flatMap(t=>
       Array.from({length:t.quantity},(_,i)=>({t,copy:n*t.quantity+i})))}:contour(d,types,n+1,seed,deadline,mode!=="contour"&&seed%3!==0)
     if(!state)break
     let p=state.missing.length?null:state.placed
@@ -262,15 +268,15 @@ async function solve(d,seconds,emit=()=>{},mode="v3",initialSeed=1){
     if(!advanced&&!p&&mode!=='contour'&&state.missing.length<=Math.max(75,qty*3)&&(reuse||seed%3!==0)){
       p=improve(state,seed,3)
     }
-    failures++
+    if(!firstTrial)failures++
     if(p){
       const candidate=output(p)
-      if(check(d,candidate,n+1)){
+      if(check(d,candidate,target)){
         failures=0
-        method=angled?'diagonal':advanced?'v3':!state.missing.length?'contour':stats.rounds>before?'alns':'holes'
+        method=periodic?'v4':angled?'diagonal':advanced?'v3':!state.missing.length?'contour':stats.rounds>before?'alns':'holes'
         trace=p.map(a=>({angle:a.v.angle*180/Math.PI,slot:advanced?v3.slot(a):orientations(a.t).indexOf(a.v),pair:a.pair,
           hole:a.hole,choices:a.choices||[],row:a.row,x:a.x}))
-        incumbent=p;best=candidate;n++;if(v3)stats.missing={};emit(snapshot('gain'))
+        incumbent=p;best=candidate;n=target;if(v3)stats.missing={};emit(snapshot('gain'))
       }
     }
     if(elapsed()-last>.25){last=elapsed();emit({phase:'search',stats:structuredClone(stats),attempt,n,elapsed:last})}

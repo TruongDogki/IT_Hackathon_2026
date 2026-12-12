@@ -17,7 +17,7 @@
 namespace hfpr {
 
 constexpr double PI = 3.14159265358979323846;
-constexpr double CHECK_EPS = 1e-7;       // Matches FabricLab-V3/src/geometry.js (stricter than BTC 1e-6)
+constexpr double CHECK_EPS = 1e-7;       // Matches FabricLab-V4/src/geometry.js (stricter than BTC 1e-6)
 constexpr double EXACT_GAP = 1.0015;     // Safe clearance >= 1.0 mm
 constexpr double EDGE_PAD = 0.0005;      // Safe fabric boundary margin
 
@@ -341,7 +341,7 @@ inline bool exactShapesConflict(const ExactShape& A, const ExactShape& B, double
     return false;
 }
 
-// Strict verifier matching BOTH FabricLab-V3/src/geometry.js AND official BTC spec
+// Strict verifier matching BOTH FabricLab-V4/src/geometry.js AND official BTC spec
 inline bool verifySolution(const Problem& prob, const std::vector<PlacementOut>& placements, int expectedN) {
     if (expectedN == 0) return placements.empty();
     std::vector<std::vector<int>> setCounts(expectedN + 1, std::vector<int>(prob.pieces.size(), 0));

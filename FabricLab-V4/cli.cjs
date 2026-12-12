@@ -10,14 +10,14 @@ const verify=require('./src/geometry.js')
 if(!isMainThread){
   const {input,seconds,mode,seed}=workerData
   solve(input,seconds,p=>{
-    if(p.placements)parentPort.postMessage({n:p.n,method:p.method,json:JSON.stringify({placements:p.placements})})
+    if(p.placements)parentPort.postMessage({n:p.n,found:p.elapsed,method:p.method,json:JSON.stringify({placements:p.placements})})
   },mode,seed).then(p=>parentPort.postMessage({done:true,stats:p.stats,attempts:p.attempt}))
     .catch(e=>{throw e})
 }
 
 function run(input,seconds=110,mode='v3',start=performance.now(),seed=1){
-  if(!Number.isSafeInteger(seed)||seed<1||!Number.isFinite(seconds)||seconds<=0||seconds>110||!['hfpr','hybrid','contour','v3','v3plus'].includes(mode))
-    throw Error('Chọn thời gian tìm kiếm trong (0,110] giây và hfpr, v3plus, v3, hybrid hoặc contour')
+  if(!Number.isSafeInteger(seed)||seed<1||!Number.isFinite(seconds)||seconds<=0||seconds>110||!['hfpr','hybrid','contour','v3','v3plus','v4'].includes(mode))
+    throw Error('Chọn thời gian tìm kiếm trong (0,110] giây và hfpr, v4, v3plus, v3, hybrid hoặc contour')
   const types=prepare(input)
   const area=types.reduce((s,t)=>s+t.area*t.quantity,0)
   return new Promise((resolve,reject)=>{
@@ -31,8 +31,8 @@ function run(input,seconds=110,mode='v3',start=performance.now(),seed=1){
       clearTimeout(timer)
       worker.terminate()
       if(error)return reject(error)
-      const {json,n,method}=best
-      resolve({json,n,method,mode,wa:input.L*input.W-area*n,utilization:n*area/(input.L*input.W),...info})
+      const {json,n,method,found}=best
+      resolve({json,n,method,found,mode,wa:input.L*input.W-area*n,utilization:n*area/(input.L*input.W),...info})
     }
     worker.on('error',e=>finish(null,e))
     worker.on('exit',code=>{if(!finished)finish(null,Error('Solver exited '+code))})
@@ -53,7 +53,7 @@ function inspect(input,solution){
 }
 async function main(){
   const [cmd,file,out='-',sec='110',mode='v3',seed='1']=process.argv.slice(2)
-  if(!file||!['solve','check','batch'].includes(cmd))throw Error('node cli.cjs solve input.json output.json [seconds] [hfpr|v3plus|v3|hybrid|contour] | check input.json output.json | batch inputDir newOutputDir [seconds] [mode]')
+  if(!file||!['solve','check','batch'].includes(cmd))throw Error('node cli.cjs solve input.json output.json [seconds] [hfpr|v4|v3plus|v3|hybrid|contour] | check input.json output.json | batch inputDir newOutputDir [seconds] [mode]')
   if(cmd==='check')return console.log(JSON.stringify(inspect(read(file),read(out))))
   const batch=cmd==='batch'
   const files=batch?fs.readdirSync(file).filter(f=>f.endsWith('.json')).sort():[file]

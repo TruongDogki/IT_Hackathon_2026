@@ -23,6 +23,7 @@ struct PairVariant {
     int offRowA = 0, offRowB = 0;
     SlabVariant combined;
     double gainRatio = 1.0;
+    double bboxLoss = 1e18;
 };
 
 struct LiveItem {
@@ -30,15 +31,20 @@ struct LiveItem {
     int typeIdx = 0;
     int varIdx = 0;
     double x = 0.0;
+    double y = 0.0;       // Exact continuous minY on fabric (for discrete items: row * SLAB_PITCH + EDGE_PAD)
     int row = 0;
+    int rMin = 0, rMax = 0;
     double regret = 0.0;
 };
 
 struct HFPRStats {
     int phase1SeededN = 0;
+    int blockStrategyN = 0;
     int evictions = 0;
     int rearrangePasses = 0;
     int compactionMoves = 0;
+    int continuousShifts = 0;
+    double continuousGainMm = 0.0;
     int upwardProbes = 0;
     int upwardGains = 0;
     int pairPlacements = 0;
@@ -60,24 +66,43 @@ struct HFPRState {
 class HFPRSolver {
 public:
     const Problem& prob;
-    // Compact, tiered orientation sets (keeps search blazingly fast!)
-    std::vector<std::vector<SlabVariant>> allVars;  // [typeIdx][varIdx]
+    std::vector<std::vector<SlabVariant>> allVars;
     std::vector<std::vector<int>> baseVarIdx;       // 4 cardinals (1 for circle)
-    std::vector<std::vector<int>> extVarIdx;        // cardinals + longest-edge + min-bbox (<= 10)
-    std::vector<std::vector<int>> diagVarIdx;       // cardinals + diagonal tilts ±3, ±6, ±9 (<= 16)
-    std::vector<std::vector<int>> fineVarIdx;       // ext + ±2 deg micro-tilts (<= 16)
+    std::vector<std::vector<int>> extVarIdx;        // cardinals + longest-edge + min-bbox (<= 12)
+    std::vector<std::vector<int>> diagVarIdx;       // ALL 4 cardinals ±3, ±6, ±9 (28 angles!)
+    std::vector<std::vector<int>> fineVarIdx;       // ext + ±2 deg micro-tilts
+
+    struct MotifPart {
+        int ti = 0;
+        int vi = 0;
+        double x = 0.0;
+        int row = 0;
+    };
+    struct Motif {
+        std::vector<MotifPart> parts;
+        std::vector<double> left;
+        std::vector<double> right;
+        std::vector<uint8_t> nonEmpty;
+        double w = 0.0, h = 0.0, area = 0.0, step = 1.0, cost = 1e18;
+        std::vector<std::pair<int, int>> need;
+    };
 
     std::vector<bool> isMajorType;
-    std::vector<std::vector<PairVariant>> basePairs; // Fast pairs built from baseVarIdx
-    std::vector<std::vector<PairVariant>> diagPairs; // Tilted pairs built lazily on first diag pass
+    std::vector<bool> isLongStrip;                  // aspect ratio >= 7:1 (deferred to edge/gap fill!)
+    std::vector<std::vector<PairVariant>> basePairs;
+    std::vector<std::vector<PairVariant>> diagPairs;
     bool diagPairsBuilt = false;
+
+    std::vector<std::vector<Motif>> unitMotifCache;
+    std::unordered_map<uint64_t, std::vector<Motif>> motifLibCache;
+    std::unordered_map<uint64_t, bool> periodicTried;
 
     HFPRStats stats;
     bool verboseTrace = false;
 
     explicit HFPRSolver(const Problem& p, bool trace = false)
         : prob(p), verboseTrace(trace) {
-        identifyMajorTypes();
+        identifyPieceRoles();
         preprocessOrientations();
         buildSamePairs(false);
     }
@@ -126,34 +151,80 @@ public:
             return true;
         };
 
+        // ---- STRATEGY 0: Block Strategy ----
+        // Sub-mode A: Interlocking 1/2-set Macro-Tile Tiling + Border Fill
+        // Sub-mode B: Hexagonal Honeycomb Circle Lattice + Homogeneous Polygon Zones (when circles present)
+        if (!expired()) {
+            HFPRState blockSt(prob.L, prob.W, (int)prob.pieces.size());
+            auto blockDeadline = std::min(deadline, Clock::now() + std::chrono::milliseconds(250));
+            int blockN = runBlockStrategy(blockSt, blockDeadline, rng);
+            stats.blockStrategyN = blockN;
+            if (blockN > outBestN) {
+                tryCommit(blockSt, blockN, "HFPR-BlockStrategy");
+            }
+        }
+
+        // Sub-mode C: Block Strategy — Periodic Lane Motif Tiling (AA/AB/BA/ABA/BAB with longest-edge + ±2°/±3°/±6°/±9°)
+        // + Leftward Difference-Constraint Compaction! Dominates dense multi-panel polygon sets (e.g. 000042->34, 000000->28)!
+        bool hasAnyCircles = false;
+        for (const auto& pt : prob.pieces) if (pt.isCircle) hasAnyCircles = true;
+        int periodicTrial = 0;
+        if (!hasAnyCircles && prob.upperBound <= 120 && !expired() && outBestN < prob.upperBound) {
+            long long pBudgetMs = std::min<long long>(1800, (long long)(safeBudget * 360.0));
+            auto pDeadline = std::min(deadline, Clock::now() + std::chrono::milliseconds(pBudgetMs));
+            int jumpTarget = std::max(outBestN + 1, std::min(prob.upperBound, (int)std::floor(0.77 * prob.upperBound)));
+            for (int iter = 0; iter < 6 && !expired() && Clock::now() < pDeadline && outBestN < prob.upperBound; ++iter) {
+                int targetN = (iter == 0) ? jumpTarget : (outBestN + 1);
+                if (targetN > prob.upperBound) break;
+                HFPRState pSt(prob.L, prob.W, (int)prob.pieces.size());
+                if (runPeriodicMotifTrial(targetN, periodicTrial++, pSt, pDeadline, rng)) {
+                    if (tryCommit(pSt, targetN, "HFPR-BlockStrategy-PeriodicMotif")) {
+                        stats.blockStrategyN = std::max(stats.blockStrategyN, targetN);
+                        // Immediately climb +1 using the same winning periodic configuration!
+                        int winIter = periodicTrial - 1;
+                        while (outBestN < prob.upperBound && !expired() && Clock::now() < pDeadline) {
+                            HFPRState climbSt(prob.L, prob.W, (int)prob.pieces.size());
+                            if (runPeriodicMotifTrial(outBestN + 1, winIter, climbSt, pDeadline, rng)) {
+                                if (tryCommit(climbSt, outBestN + 1, "HFPR-BlockStrategy-PeriodicMotif")) {
+                                    stats.blockStrategyN = std::max(stats.blockStrategyN, outBestN);
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         // Diverse HFPR configurations:
-        // rankMode: 0=weighted(q*A), 1=unit(A), 2=hybrid(q*A + maxDim), 3=jittered
-        // costMode: 0=min(x+w), 1=min(x)
-        // seedMode: 0=skyline+pair, 1=slab+pair, 2=skyline-single
+        // rankMode: 0=weighted(q*A), 1=unit(A), 2=hybrid, 3=jittered, 4=ascending-major (V3+ diagonal winner!)
+        // seedMode: 0=skyline-pair, 1=slab, 2=beam-skyline-pair (width-4 beam!)
         struct Config {
             int rankMode;
             int costMode;
             int seedMode;
             bool usePairs;
             bool useDiag;
+            bool deferStrips;
             int stride;
             double skyBias;
             const char* name;
         };
         const std::vector<Config> configs = {
-            {0, 0, 0, true,  false, 2, 0.55, "HFPR-sky-pair-weighted"},
-            {1, 0, 0, true,  false, 2, 0.35, "HFPR-sky-pair-unit"},
-            {0, 0, 1, false, false, 2, 0.80, "HFPR-slab-weighted-maxX"},
-            {0, 1, 1, false, false, 2, 0.50, "HFPR-slab-weighted-minX"},
-            {0, 0, 0, true,  true,  2, 1.20, "HFPR-sky-diag-pair"},
-            {2, 0, 0, true,  false, 1, 0.75, "HFPR-sky-hybrid-fine"},
-            {1, 1, 0, true,  true,  2, 0.45, "HFPR-sky-unit-diag"},
-            {3, 0, 0, true,  false, 2, 0.90, "HFPR-jitter-pair"},
-            {3, 0, 1, false, false, 1, 0.60, "HFPR-jitter-slab-fine"},
-            {3, 1, 0, true,  true,  2, 1.50, "HFPR-jitter-diag"},
+            {0, 0, 0, true,  false, false, 2, 0.55, "HFPR-SkyPair-Weighted"},
+            {4, 0, 2, true,  true,  true,  1, 2.00, "HFPR-BeamDiag-AscMajor-DeferStrip"},
+            {1, 0, 0, true,  false, false, 2, 0.35, "HFPR-SkyPair-Unit"},
+            {0, 0, 1, false, false, false, 2, 0.80, "HFPR-Slab-Right"},
+            {0, 0, 2, true,  true,  true,  2, 1.25, "HFPR-BeamDiag-Weighted-DeferStrip"},
+            {0, 0, 0, true,  false, true,  2, 0.50, "HFPR-SkyPair-Weighted-DeferStrip"},
+            {1, 0, 2, true,  false, true,  2, 0.75, "HFPR-BeamPair-Unit"},
+            {0, 1, 1, false, false, false, 2, 0.50, "HFPR-Slab-MinX"},
+            {2, 0, 0, true,  false, false, 1, 0.75, "HFPR-Hybrid-Fine"},
+            {3, 0, 2, true,  true,  true,  2, 1.50, "HFPR-BeamDiag-Jitter"},
+            {3, 0, 0, true,  false, false, 2, 0.65, "HFPR-Jitter-Pair"},
         };
 
-        // Keep top-3 near-feasible (n_best + 1) states for Phase 4 ALNS-Rearrange memory!
         struct PartialMem {
             HFPRState st;
             std::vector<int> missing;
@@ -161,6 +232,7 @@ public:
         };
         std::vector<PartialMem> nearMemory;
         int nearMemTargetN = 0;
+        int lastCompactedN = -1;
 
         int passIdx = 0;
         while (!expired() && outBestN < prob.upperBound) {
@@ -172,24 +244,121 @@ public:
             }
             stats.globalRestarts++;
 
-            // Phase 0: Hierarchy P_1 .. P_K
-            std::vector<int> hierarchy = buildHierarchy(cfg.rankMode, isJitter, rng);
-            int initN = (passIdx == 0 || outBestN < (int)(0.65 * prob.effUpperBound))
-                ? std::min(prob.effUpperBound, prob.upperBound)
-                : std::min(prob.upperBound, outBestN + 3);
+            std::vector<int> hierarchy = buildHierarchy(cfg.rankMode, cfg.deferStrips, isJitter, rng);
+            int initN = (cfg.seedMode == 2 && outBestN > 0)
+                ? std::min(prob.upperBound, outBestN + 1)
+                : ((passIdx == 0 || outBestN < (int)(0.65 * prob.effUpperBound))
+                    ? std::min(prob.effUpperBound, prob.upperBound)
+                    : std::min(prob.upperBound, outBestN + 3));
             initN = std::max(initN, outBestN + 1);
             if (initN > prob.upperBound) initN = prob.upperBound;
 
             HFPRState state(prob.L, prob.W, (int)prob.pieces.size());
-            int curN = runFourPhaseHFPR(state, hierarchy, initN, cfg.costMode, cfg.seedMode,
-                                        cfg.usePairs, cfg.useDiag, cfg.stride, cfg.skyBias,
+            int curN = 0;
+            if (cfg.seedMode == 2) {
+                HFPRState nearSt;
+                std::vector<int> nearMiss;
+                double nearE = 1e18;
+                curN = runBeamHFPR(state, hierarchy, initN, cfg.useDiag, cfg.deferStrips,
+                                   cfg.stride, cfg.skyBias, deadline, rng, outBestN, tryCommit,
+                                   &nearSt, &nearMiss, &nearE);
+                if (curN == 0 && !nearMiss.empty() && nearE < 0.85 && initN == outBestN + 1) {
+                    if (nearMemTargetN != initN) {
+                        nearMemory.clear();
+                        nearMemTargetN = initN;
+                    }
+                    nearMemory.push_back({std::move(nearSt), std::move(nearMiss), nearE});
+                    std::sort(nearMemory.begin(), nearMemory.end(), [](const PartialMem& a, const PartialMem& b) {
+                        return a.energy < b.energy;
+                    });
+                    if (nearMemory.size() > 3) nearMemory.resize(3);
+                }
+            } else {
+                curN = runFourPhaseHFPR(state, hierarchy, initN, cfg.costMode, cfg.seedMode,
+                                        cfg.usePairs, cfg.useDiag, cfg.deferStrips, cfg.stride, cfg.skyBias,
                                         deadline, rng, outBestN, tryCommit);
-
-            if (curN > outBestN) {
-                tryCommit(state, curN, cfg.name);
             }
 
-            // Phase 4: Global Rearrange + Upward Expansion (n_best -> n_best + 1)
+            if (curN > outBestN) {
+                if (tryCommit(state, curN, cfg.name) && cfg.seedMode == 2) {
+                    // Immediately climb +1 with the winning Beam configuration!
+                    while (outBestN < prob.upperBound && !expired()) {
+                        HFPRState climbSt(prob.L, prob.W, (int)prob.pieces.size());
+                        HFPRState nearSt;
+                        std::vector<int> nearMiss;
+                        double nearE = 1e18;
+                        int nextN = runBeamHFPR(climbSt, hierarchy, outBestN + 1, cfg.useDiag, cfg.deferStrips,
+                                                cfg.stride, cfg.skyBias, deadline, rng, outBestN, tryCommit,
+                                                &nearSt, &nearMiss, &nearE);
+                        if (nextN > outBestN && tryCommit(climbSt, nextN, cfg.name)) continue;
+                        if (nextN == 0 && !nearMiss.empty() && nearE < 0.85) {
+                            if (nearMemTargetN != outBestN + 1) {
+                                nearMemory.clear();
+                                nearMemTargetN = outBestN + 1;
+                            }
+                            nearMemory.push_back({std::move(nearSt), std::move(nearMiss), nearE});
+                            std::sort(nearMemory.begin(), nearMemory.end(), [](const PartialMem& a, const PartialMem& b) {
+                                return a.energy < b.energy;
+                            });
+                            if (nearMemory.size() > 3) nearMemory.resize(3);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // Also try remaining Periodic Lane Motif configs periodically (iter 6..11) on outBestN + 1!
+            if (!hasAnyCircles && prob.upperBound <= 120 && passIdx >= 2 && (passIdx % 2 == 0)
+                && periodicTrial < 12 && outBestN < prob.upperBound && !expired()) {
+                auto pBurst = std::min(deadline, Clock::now() + std::chrono::milliseconds(450));
+                HFPRState pSt(prob.L, prob.W, (int)prob.pieces.size());
+                int tN = outBestN + 1;
+                if (runPeriodicMotifTrial(tN, periodicTrial++, pSt, pBurst, rng)) {
+                    if (tryCommit(pSt, tN, "HFPR-BlockStrategy-PeriodicMotif")) {
+                        nearMemory.clear();
+                        nearMemTargetN = outBestN + 1;
+                    }
+                }
+            }
+
+            // ---- UPGRADE #2 + #4: Exact Continuous Vector Compaction + Multi-Direction Shake! ----
+            // Runs once per newly reached bestN to remove 2mm slab slack and reclaim 50..250mm on right frontier!
+            if (hasBestState && outBestN != lastCompactedN && outBestN < prob.upperBound && !expired()) {
+                lastCompactedN = outBestN;
+                auto compDeadline = std::min(deadline, Clock::now() + std::chrono::milliseconds(300));
+                HFPRState compacted = bestLiveState;
+                double savedMm = exactContinuousCompact(compacted, compDeadline);
+                if (savedMm > 1.0 && !expired()) {
+                    // Verify compacted state is 100% valid, then immediately probe +1 complete set!
+                    auto checkC = exportPlacements(compacted, outBestN);
+                    if (verifySolution(prob, checkC, outBestN)) {
+                        bestLiveState = compacted;
+                        bestPlacements = std::move(checkC);
+                        stats.continuousGainMm += savedMm;
+                        if (verboseTrace) {
+                            std::cerr << "[HFPR t=" << std::fixed << std::setprecision(3) << elapsedSec()
+                                      << "s] Continuous Vector Compaction reclaimed " << std::setprecision(1)
+                                      << savedMm << " mm (new maxX=" << compacted.grid.activeMaxX << ")\n";
+                        }
+                        // Try squeezing +1 set right after continuous compaction!
+                        auto expDeadline = std::min(deadline, Clock::now() + std::chrono::milliseconds(350));
+                        HFPRState expSt = bestLiveState;
+                        std::vector<int> expMiss;
+                        for (int ti : hierarchy) {
+                            for (int c = 0; c < prob.pieces[ti].quantity; ++c) expMiss.push_back(ti);
+                        }
+                        double outE = 1e18;
+                        if (tryGlobalUpwardExpand(expSt, expMiss, hierarchy, expDeadline, rng, outE)) {
+                            if (tryCommit(expSt, outBestN + 1, "HFPR-ContinuousCompact+Expand")) {
+                                nearMemory.clear();
+                                nearMemTargetN = outBestN + 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- PHASE 4: Global ALNS Rearrange + Upward Expansion (n_best -> n_best + 1) ----
             if (hasBestState && !expired() && outBestN < prob.upperBound) {
                 int targetN = outBestN + 1;
                 if (nearMemTargetN != targetN) {
@@ -197,11 +366,9 @@ public:
                     nearMemTargetN = targetN;
                 }
 
-                // Allocate a short, focused ALNS burst (~200-350ms) to try squeezing +1 set into live state
-                auto burstMs = (passIdx < 3) ? 220 : 350;
+                auto burstMs = (passIdx < 3) ? 220 : 320;
                 auto burstDeadline = std::min(deadline, Clock::now() + std::chrono::milliseconds(burstMs));
 
-                // Alternate starting from bestLiveState (+1 missing set) OR resuming best near-feasible partial state
                 HFPRState workState;
                 std::vector<int> workMiss;
                 if (!nearMemory.empty() && (passIdx % 2 == 1)) {
@@ -237,9 +404,22 @@ public:
     }
 
 private:
-    void identifyMajorTypes() {
+    void identifyPieceRoles() {
         size_t K = prob.pieces.size();
         isMajorType.assign(K, false);
+        isLongStrip.assign(K, false);
+
+        for (size_t ti = 0; ti < K; ++ti) {
+            const auto& pt = prob.pieces[ti];
+            if (!pt.isCircle) {
+                double mn = std::min(pt.origW, pt.origH);
+                double mx = std::max(pt.origW, pt.origH);
+                if (mn > 0.1 && (mx / mn) >= 7.0) {
+                    isLongStrip[ti] = true;
+                }
+            }
+        }
+
         std::vector<int> order(K);
         std::iota(order.begin(), order.end(), 0);
         std::sort(order.begin(), order.end(), [&](int a, int b) {
@@ -247,7 +427,7 @@ private:
         });
         double covered = 0.0;
         for (int ti : order) {
-            if (covered < 0.90 * prob.setArea || prob.pieces[ti].maxDim > 0.55 * prob.W) {
+            if (covered < 0.92 * prob.setArea || prob.pieces[ti].maxDim > 0.55 * prob.W) {
                 isMajorType[ti] = true;
             }
             covered += prob.pieces[ti].area * prob.pieces[ti].quantity;
@@ -255,7 +435,7 @@ private:
         if (!order.empty()) isMajorType[order[0]] = true;
     }
 
-    // ======================== Phase 0: Compact Tiered Orientation Library ========================
+    // ======================== Phase 0: Full 4-Quadrant Tiered Orientations ========================
 
     void preprocessOrientations() {
         size_t K = prob.pieces.size();
@@ -270,16 +450,13 @@ private:
             if (r < 0.0) r += 2.0 * PI;
             return r;
         };
-        const double minSep = 0.5 * PI / 180.0;
+            const double minSep = 0.15 * PI / 180.0;
 
         for (size_t ti = 0; ti < K; ++ti) {
             const auto& pt = prob.pieces[ti];
             if (pt.isCircle) {
                 allVars[ti].push_back(buildSlabVariant(pt, 0.0, 0));
-                baseVarIdx[ti] = {0};
-                extVarIdx[ti] = {0};
-                diagVarIdx[ti] = {0};
-                fineVarIdx[ti] = {0};
+                baseVarIdx[ti] = extVarIdx[ti] = diagVarIdx[ti] = fineVarIdx[ti] = {0};
                 continue;
             }
 
@@ -309,7 +486,7 @@ private:
                 addUnique(fineVarIdx[ti], vid);
             }
 
-            // 2. Longest-edge alignment -> add to ext & fine
+            // 2. Longest-edge alignment -> ext & fine
             double maxEdge2 = -1.0, edgeTheta = 0.0;
             const auto& ov = pt.origVerts;
             for (size_t i = 0; i < ov.size(); ++i) {
@@ -327,7 +504,7 @@ private:
                 addUnique(fineVarIdx[ti], vid);
             }
 
-            // 3. Min-bbox angle (coarse 5-deg scan) -> add to ext & fine (2 opposite orientations)
+            // 3. Min-bbox angle -> ext & fine
             double bestBboxArea = 1e18, bestBboxRad = 0.0;
             for (int deg = 0; deg < 90; deg += 5) {
                 double rad = deg * PI / 180.0;
@@ -348,30 +525,81 @@ private:
                 addUnique(fineVarIdx[ti], vid);
             }
 
-            // 4. Diagonal tilts (±3, ±6, ±9 around 0 and 180, plus ±6 around 90 and 270 -> compact <= 16 angles)
-            const double diagMain[] = {-9.0, -6.0, -3.0, 3.0, 6.0, 9.0};
-            for (double dd : diagMain) {
-                addUnique(diagVarIdx[ti], getOrAdd(dd * PI / 180.0));
-                addUnique(diagVarIdx[ti], getOrAdd((180.0 + dd) * PI / 180.0));
-            }
-            // Add 45/135/225/315 for concave interlocking pieces if fill < 75%
-            double origFill = pt.area / std::max(1.0, pt.origW * pt.origH);
-            if (origFill < 0.78) {
+            // 4. FULL 4-QUADRANT Diagonal tilts (±3, ±6, ±9 around ALL 0, 90, 180, 270!)
+            // Captures 84°/264°, 96°/276°, 93°/273°, 171°/351° for vertical & horizontal trouser panels!
+            for (double dd : {-9.0, -6.0, -3.0, 3.0, 6.0, 9.0}) {
                 for (int k = 0; k < 4; ++k) {
-                    int vid = getOrAdd((45.0 + 90.0 * k) * PI / 180.0);
-                    addUnique(extVarIdx[ti], vid);
-                    addUnique(diagVarIdx[ti], vid);
-                    addUnique(fineVarIdx[ti], vid);
+                    addUnique(diagVarIdx[ti], getOrAdd((dd + 90.0 * k) * PI / 180.0));
                 }
             }
 
-            // 5. Fine micro-tilts (±2 deg around 0, 90, 180, 270) -> fineVarIdx only
-            for (double fd : {-2.0, 2.0}) {
+            // 5. Fine micro-tilts (±2 deg & ±6 deg around cardinals) -> fineVarIdx
+            for (double fd : {-2.0, 2.0, -6.0, 6.0}) {
                 for (int k = 0; k < 4; ++k) {
                     addUnique(fineVarIdx[ti], getOrAdd((fd + 90.0 * k) * PI / 180.0));
                 }
             }
         }
+    }
+
+    PairVariant makeCombinedPair(int typeA, int varA, int typeB, int varB,
+                                 double dx, int dy, double loss, double gainRatio) const {
+        const auto& A = allVars[typeA][varA];
+        const auto& B = allVars[typeB][varB];
+        PairVariant pv;
+        pv.typeA = typeA; pv.typeB = typeB;
+        pv.varA = varA; pv.varB = varB;
+        pv.offXA = 0.0; pv.offXB = dx;
+        pv.offRowA = std::max(0, -dy);
+        pv.offRowB = std::max(0, dy);
+        pv.gainRatio = gainRatio;
+        pv.bboxLoss = loss;
+
+        double combW = std::max(pv.offXA + A.w, pv.offXB + B.w);
+        double combH = std::max(pv.offRowA * SLAB_PITCH + A.h, pv.offRowB * SLAB_PITCH + B.h);
+        SlabVariant comb;
+        comb.w = combW;
+        comb.h = combH;
+        int numSlabs = std::max(pv.offRowA + (int)A.bands.size(), pv.offRowB + (int)B.bands.size());
+        comb.bands.resize(numSlabs);
+        comb.left.assign(numSlabs, 1e18);
+        comb.right.assign(numSlabs, -1e18);
+        for (int s = 0; s < numSlabs; ++s) {
+            std::vector<Span> sp;
+            int sA = s - pv.offRowA;
+            if (sA >= 0 && sA < (int)A.bands.size()) {
+                for (const auto& b : A.bands[sA]) sp.push_back({b.lo + pv.offXA, b.hi + pv.offXA});
+            }
+            int sB = s - pv.offRowB;
+            if (sB >= 0 && sB < (int)B.bands.size()) {
+                for (const auto& b : B.bands[sB]) sp.push_back({b.lo + pv.offXB, b.hi + pv.offXB});
+            }
+            if (sp.empty()) continue;
+            std::sort(sp.begin(), sp.end(), [](const Span& u, const Span& v) { return u.lo < v.lo; });
+            auto& merged = comb.bands[s];
+            merged.push_back(sp[0]);
+            for (size_t k = 1; k < sp.size(); ++k) {
+                if (sp[k].lo <= merged.back().hi + 1e-8) merged.back().hi = std::max(merged.back().hi, sp[k].hi);
+                else merged.push_back(sp[k]);
+            }
+            comb.left[s] = merged.front().lo;
+            comb.right[s] = merged.back().hi;
+        }
+        for (int s = 0; s < numSlabs; ++s) {
+            if (!comb.bands[s].empty()) comb.probeOrder.push_back(s);
+        }
+        std::sort(comb.probeOrder.begin(), comb.probeOrder.end(), [&](int a, int b) {
+            return (comb.right[a] - comb.left[a]) > (comb.right[b] - comb.left[b]);
+        });
+        if (!comb.probeOrder.empty()) {
+            comb.widestSlab = comb.probeOrder[0];
+            comb.maxBandWidth = 0.0;
+            for (const auto& sp : comb.bands[comb.widestSlab]) {
+                comb.maxBandWidth = std::max(comb.maxBandWidth, sp.hi - sp.lo);
+            }
+        }
+        pv.combined = std::move(comb);
+        return pv;
     }
 
     void buildSamePairs(bool diagonalMode) {
@@ -383,7 +611,8 @@ private:
             if (pt.isCircle || !isMajorType[ti]) continue;
 
             const auto& candVars = diagonalMode ? diagVarIdx[ti] : baseVarIdx[ti];
-            std::vector<PairVariant> bestCands;
+            struct RawPair { int va, vb; double dx; int dy; double loss, gainRatio, w, h; };
+            std::vector<RawPair> bestCands;
 
             for (int va : candVars) {
                 const auto& A = allVars[ti][va];
@@ -392,15 +621,15 @@ private:
                     const auto& B = allVars[ti][vb];
                     if (B.w > prob.L - 2 * EDGE_PAD || B.h > prob.W - 2 * EDGE_PAD) continue;
                     if (diagonalMode) {
-                        // In diagonal mode, pair matching or opposite-tilted angles (within 3 deg of 0 or 180 diff)
+                        // Opposite (180 deg) or identical (0 deg) tilt within ±4° -> catches (87,264), (90,267) & keeps top-6 tight!
                         double adiff = std::fmod(std::fabs(A.angle - B.angle), PI);
-                        if (adiff > 3.5 * PI / 180.0 && (PI - adiff) > 3.5 * PI / 180.0) continue;
+                        if (adiff > 4.0 * PI / 180.0 && (PI - adiff) > 4.0 * PI / 180.0) continue;
                     }
 
                     int maxShift = (int)std::floor(std::min(A.h, B.h) / SLAB_PITCH * 0.65);
-                    int step = std::max(1, maxShift / 10);
+                    int step = std::max(1, maxShift / 14);
                     double bestLoss = 1e18;
-                    PairVariant bestPV;
+                    RawPair bestRP{};
                     bool found = false;
 
                     for (int dy = -maxShift; dy <= maxShift; dy += step) {
@@ -424,94 +653,61 @@ private:
                         if (loss < bestLoss) {
                             bestLoss = loss;
                             found = true;
-                            bestPV.typeA = bestPV.typeB = (int)ti;
-                            bestPV.varA = va;
-                            bestPV.varB = vb;
-                            bestPV.offXA = 0.0;
-                            bestPV.offXB = dx;
-                            bestPV.offRowA = offRowA;
-                            bestPV.offRowB = offRowB;
-                            bestPV.gainRatio = loss / std::max(1.0, A.w * A.h + B.w * B.h);
+                            bestRP = {va, vb, dx, dy, loss, loss / std::max(1.0, A.w * A.h + B.w * B.h), combW, combH};
                         }
                     }
-                    if (found && bestPV.gainRatio < 0.99) {
-                        bestCands.push_back(bestPV);
-                    }
+                    if (found) bestCands.push_back(bestRP);
                 }
             }
 
-            std::sort(bestCands.begin(), bestCands.end(), [](const PairVariant& a, const PairVariant& b) {
-                return a.gainRatio < b.gainRatio;
+            std::sort(bestCands.begin(), bestCands.end(), [](const RawPair& a, const RawPair& b) {
+                return a.loss < b.loss;
             });
 
-            for (auto& pv : bestCands) {
-                if (targetVec[ti].size() >= 4) break;
-                const auto& A = allVars[ti][pv.varA];
-                const auto& B = allVars[ti][pv.varB];
-                double combW = std::max(pv.offXA + A.w, pv.offXB + B.w);
-                double combH = std::max(pv.offRowA * SLAB_PITCH + A.h, pv.offRowB * SLAB_PITCH + B.h);
-
+            // Keep the top 6 tightest pairs strictly by bounding-box area (loss = w * h),
+            // never injecting loose high-waste pairs via artificial H/V quotas!
+            int maxKeep = diagonalMode ? 6 : 5;
+            for (const auto& rp : bestCands) {
+                if ((int)targetVec[ti].size() >= maxKeep) break;
                 bool dup = false;
                 for (const auto& ex : targetVec[ti]) {
-                    if (std::fabs(ex.combined.w - combW) < 6.0 && std::fabs(ex.combined.h - combH) < 6.0) {
+                    if (ex.varA == rp.va && ex.varB == rp.vb) { dup = true; break; }
+                    if (!diagonalMode && std::fabs(ex.combined.w - rp.w) < 4.0 && std::fabs(ex.combined.h - rp.h) < 4.0) {
                         dup = true;
                         break;
                     }
                 }
                 if (dup) continue;
-
-                SlabVariant comb;
-                comb.w = combW;
-                comb.h = combH;
-                int numSlabs = std::max(pv.offRowA + (int)A.bands.size(), pv.offRowB + (int)B.bands.size());
-                comb.bands.resize(numSlabs);
-                comb.left.assign(numSlabs, 1e18);
-                comb.right.assign(numSlabs, -1e18);
-                for (int s = 0; s < numSlabs; ++s) {
-                    std::vector<Span> sp;
-                    int sA = s - pv.offRowA;
-                    if (sA >= 0 && sA < (int)A.bands.size()) {
-                        for (const auto& b : A.bands[sA]) sp.push_back({b.lo + pv.offXA, b.hi + pv.offXA});
-                    }
-                    int sB = s - pv.offRowB;
-                    if (sB >= 0 && sB < (int)B.bands.size()) {
-                        for (const auto& b : B.bands[sB]) sp.push_back({b.lo + pv.offXB, b.hi + pv.offXB});
-                    }
-                    if (sp.empty()) continue;
-                    std::sort(sp.begin(), sp.end(), [](const Span& u, const Span& v) { return u.lo < v.lo; });
-                    auto& merged = comb.bands[s];
-                    merged.push_back(sp[0]);
-                    for (size_t k = 1; k < sp.size(); ++k) {
-                        if (sp[k].lo <= merged.back().hi + 1e-8) merged.back().hi = std::max(merged.back().hi, sp[k].hi);
-                        else merged.push_back(sp[k]);
-                    }
-                    comb.left[s] = merged.front().lo;
-                    comb.right[s] = merged.back().hi;
-                }
-                for (int s = 0; s < numSlabs; ++s) {
-                    if (!comb.bands[s].empty()) comb.probeOrder.push_back(s);
-                }
-                std::sort(comb.probeOrder.begin(), comb.probeOrder.end(), [&](int a, int b) {
-                    return (comb.right[a] - comb.left[a]) > (comb.right[b] - comb.left[b]);
-                });
-                if (!comb.probeOrder.empty()) {
-                    comb.widestSlab = comb.probeOrder[0];
-                    comb.maxBandWidth = 0.0;
-                    for (const auto& sp : comb.bands[comb.widestSlab]) {
-                        comb.maxBandWidth = std::max(comb.maxBandWidth, sp.hi - sp.lo);
-                    }
-                }
-                pv.combined = std::move(comb);
-                targetVec[ti].push_back(std::move(pv));
+                targetVec[ti].push_back(makeCombinedPair((int)ti, rp.va, (int)ti, rp.vb, rp.dx, rp.dy, rp.loss, rp.gainRatio));
             }
         }
     }
 
-    std::vector<int> buildHierarchy(int rankMode, bool jitter, std::mt19937& rng) const {
+    std::vector<int> buildHierarchy(int rankMode, bool deferStrips, bool jitter, std::mt19937& rng) const {
         std::vector<int> order(prob.pieces.size());
         std::iota(order.begin(), order.end(), 0);
-        std::uniform_real_distribution<double> udist(0.82, 1.18);
+        std::uniform_real_distribution<double> udist(0.84, 1.16);
+
+        if (rankMode == 4) {
+            // Ascending-Major order: non-strip major pieces sorted ASCENDING by unit area,
+            // then deferred long strips & small pieces descending by area!
+            std::vector<int> majors, rest;
+            for (int ti : order) {
+                if (isMajorType[ti] && !(deferStrips && isLongStrip[ti])) majors.push_back(ti);
+                else rest.push_back(ti);
+            }
+            std::sort(majors.begin(), majors.end(), [&](int a, int b) {
+                return prob.pieces[a].area < prob.pieces[b].area;
+            });
+            std::sort(rest.begin(), rest.end(), [&](int a, int b) {
+                return prob.pieces[a].area > prob.pieces[b].area;
+            });
+            majors.insert(majors.end(), rest.begin(), rest.end());
+            return majors;
+        }
+
         std::vector<double> key(prob.pieces.size());
+        double minMajorKey = 1e18;
         for (size_t i = 0; i < prob.pieces.size(); ++i) {
             const auto& pt = prob.pieces[i];
             double base = 0.0;
@@ -519,6 +715,15 @@ private:
             else if (rankMode == 1) base = pt.area;
             else base = pt.area * pt.quantity * (1.0 + 0.35 * pt.maxDim / std::max(1.0, (double)prob.W));
             key[i] = jitter ? (base * udist(rng)) : base;
+            if (isMajorType[i] && !isLongStrip[i]) minMajorKey = std::min(minMajorKey, key[i]);
+        }
+        if (deferStrips && minMajorKey < 1e17) {
+            // Place deferred long strips right AFTER major non-strip panels, BEFORE smaller fillers!
+            for (size_t i = 0; i < prob.pieces.size(); ++i) {
+                if (isLongStrip[i] && key[i] >= minMajorKey) {
+                    key[i] = minMajorKey * 0.99 - 1e-3 * (double)i;
+                }
+            }
         }
         std::sort(order.begin(), order.end(), [&](int a, int b) { return key[a] > key[b]; });
         return order;
@@ -527,22 +732,44 @@ private:
     // ======================== Live State Primitives ========================
 
     void addLiveItem(HFPRState& st, int typeIdx, int varIdx, double x, int row, double regret = 0.0) {
+        const auto& sv = allVars[typeIdx][varIdx];
         LiveItem item;
         item.uid = st.nextUid++;
         item.typeIdx = typeIdx;
         item.varIdx = varIdx;
         item.x = x;
+        item.y = row * SLAB_PITCH + EDGE_PAD;
         item.row = row;
+        item.rMin = row;
+        item.rMax = row + (int)sv.bands.size() - 1;
         item.regret = regret;
-        st.grid.addItem(item.uid, allVars[typeIdx][varIdx], x, row);
+        st.grid.addItem(item.uid, sv, x, row);
+        st.items.push_back(item);
+        st.typeCounts[typeIdx]++;
+    }
+
+    void addContinuousItem(HFPRState& st, int typeIdx, int varIdx, double x, double y, double regret = 0.0) {
+        const auto& sv = allVars[typeIdx][varIdx];
+        double tx = x - sv.minX, ty = y - sv.minY;
+        ExactShape es = ExactShape::fromPlacement(prob.pieces[typeIdx], sv.angle, tx, ty);
+        LiveItem item;
+        item.uid = st.nextUid++;
+        item.typeIdx = typeIdx;
+        item.varIdx = varIdx;
+        item.x = x;
+        item.y = y;
+        item.row = std::max(0, (int)std::lround((y - EDGE_PAD) / SLAB_PITCH));
+        item.rMin = std::max(0, (int)std::floor((es.minY - EDGE_PAD - SLAB_PAD) / SLAB_PITCH));
+        item.rMax = std::min(st.grid.numRows - 1, (int)std::ceil((es.maxY - EDGE_PAD + SLAB_PAD) / SLAB_PITCH) + 1);
+        item.regret = regret;
+        st.grid.addWorldShape(item.uid, es);
         st.items.push_back(item);
         st.typeCounts[typeIdx]++;
     }
 
     void removeLiveItemByIndex(HFPRState& st, size_t idx) {
         const LiveItem& it = st.items[idx];
-        int numSlabs = (int)allVars[it.typeIdx][it.varIdx].bands.size();
-        st.grid.removeItem(it.uid, it.row, numSlabs);
+        st.grid.removeItemRange(it.uid, it.rMin, it.rMax);
         st.typeCounts[it.typeIdx]--;
         st.items[idx] = st.items.back();
         st.items.pop_back();
@@ -557,7 +784,1208 @@ private:
         return true;
     }
 
-    // Ultra-fast Skyline placement for Phase 1 Seeding (maintains smooth flat right frontier + rewards contact!)
+    // ======================== STRATEGY 0: BLOCK STRATEGY ========================
+    // Builds tight interlocking 1-set & 2-set macro-blocks across multiple target heights,
+    // computes exact interlocking horizontal/vertical repeat pitches (dx_rep, dy_rep),
+    // tiles the entire fabric in ~1ms, then runs HFPR hole-fill on remaining margins!
+    int runBlockStrategy(HFPRState& outState,
+                         const std::chrono::steady_clock::time_point& deadline,
+                         std::mt19937& rng) {
+        auto expired = [&]() { return std::chrono::steady_clock::now() >= deadline; };
+        // Compute minimum single-piece bounding height so we know valid tile heights
+        double minPieceDim = 1e18, maxPieceMinDim = 0.0;
+        for (size_t ti = 0; ti < prob.pieces.size(); ++ti) {
+            double bestH = 1e18;
+            for (int vi : baseVarIdx[ti]) bestH = std::min(bestH, allVars[ti][vi].h);
+            minPieceDim = std::min(minPieceDim, bestH);
+            maxPieceMinDim = std::max(maxPieceMinDim, bestH);
+        }
+
+        // Candidate block heights (dividing fabric W evenly + compact ratios)
+        std::vector<int> candHeights;
+        for (int div : {1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20}) {
+            int h = (int)std::floor(((double)prob.W - (div - 1) * SLAB_GAP) / div);
+            if (h >= (int)std::ceil(maxPieceMinDim + 2.0) && h <= prob.W) {
+                if (candHeights.empty() || std::abs(candHeights.back() - h) >= 8) {
+                    candHeights.push_back(h);
+                }
+            }
+        }
+        if (candHeights.empty()) candHeights.push_back(prob.W);
+
+        // Sort pieces largest unit-area first for tight block packing
+        std::vector<int> blockOrder(prob.pieces.size());
+        std::iota(blockOrder.begin(), blockOrder.end(), 0);
+        std::sort(blockOrder.begin(), blockOrder.end(), [&](int a, int b) {
+            return prob.pieces[a].area > prob.pieces[b].area;
+        });
+
+        int bestBlockN = 0;
+        struct BestTile {
+            int kBlock = 1;
+            int cols = 0, rowsCnt = 0;
+            double dxRep = 0.0;
+            int dyRowRep = 0;
+            std::vector<LiveItem> tileItems;
+        } bestTile;
+
+        for (int kBlock : {1, 2}) {
+            if (kBlock > prob.upperBound) continue;
+            // Avoid wasting time on 2-set blocks when 1 set is already huge (upper < 8)
+            if (kBlock == 2 && prob.upperBound < 8) continue;
+
+            for (int hTry : candHeights) {
+                if (expired()) break;
+                // Skip heights that are way too small to even hold kBlock sets inside L
+                if ((double)hTry * prob.L < kBlock * prob.setEffArea * 0.98) continue;
+
+                // Pack kBlock sets tightly into mini-fabric (L x hTry)
+                DynamicSlabGrid mini(prob.L, hTry);
+                std::vector<LiveItem> tileItems;
+                bool ok = true;
+                int uid = 1;
+                for (int ti : blockOrder) {
+                    int copies = kBlock * prob.pieces[ti].quantity;
+                    for (int c = 0; c < copies; ++c) {
+                        if (expired()) { ok = false; break; }
+                        int stride = (hTry <= 350) ? 1 : 2;
+                        auto res = mini.probeVariants(allVars[ti], baseVarIdx[ti], stride, (double)prob.L, 0, 1e-4, nullptr);
+                        if (!res.found) {
+                            res = mini.probeVariants(allVars[ti], extVarIdx[ti], 1, (double)prob.L, 0, 1e-4, nullptr);
+                        }
+                        if (!res.found) { ok = false; break; }
+                        LiveItem it;
+                        it.uid = uid++;
+                        it.typeIdx = ti;
+                        it.varIdx = res.varIdx;
+                        it.x = res.x;
+                        it.row = res.row;
+                        it.y = res.row * SLAB_PITCH + EDGE_PAD;
+                        mini.addItem(it.uid, allVars[ti][res.varIdx], res.x, res.row);
+                        tileItems.push_back(it);
+                    }
+                    if (!ok) break;
+                }
+                if (!ok || tileItems.empty()) continue;
+
+                // Compute exact bounding box & interlocking horizontal repeat pitch dxRep!
+                double minX = 1e18, maxX = -1e18, maxY = -1e18;
+                for (const auto& it : tileItems) {
+                    const auto& sv = allVars[it.typeIdx][it.varIdx];
+                    minX = std::min(minX, it.x);
+                    maxX = std::max(maxX, it.x + sv.w);
+                    maxY = std::max(maxY, it.row * SLAB_PITCH + sv.h);
+                }
+                double blockW = maxX - minX;
+                double blockH = maxY;
+                if (blockW + 2 * EDGE_PAD > prob.L || blockH + 2 * EDGE_PAD > prob.W) continue;
+
+                // Exact interlocking horizontal repeat pitch using mini.merged[r]:
+                // Two identical copies of this block placed at x=0 and x=dxRep don't overlap iff
+                // for every row r where block has slabs: right(r) + SLAB_GAP <= dxRep + left(r)
+                double dxRep = 0.0;
+                for (int r = 0; r < mini.numRows; ++r) {
+                    if (mini.merged[r].empty()) continue;
+                    double rowL = mini.merged[r].front().lo;
+                    double rowR = mini.merged[r].back().hi;
+                    dxRep = std::max(dxRep, rowR + SLAB_GAP - rowL);
+                }
+                dxRep = std::max(dxRep, 1.0);
+
+                // Vertical repeat pitch in discrete slab rows (conservative: blockH + SLAB_GAP)
+                int dyRowRep = std::max(1, (int)std::ceil((blockH + SLAB_GAP + 0.05) / SLAB_PITCH));
+                double dyMm = dyRowRep * SLAB_PITCH;
+
+                int cols = 1 + (int)std::floor(((double)prob.L - 2.0 * EDGE_PAD - blockW) / dxRep);
+                int rowsCnt = 1 + (int)std::floor(((double)prob.W - 2.0 * EDGE_PAD - blockH) / dyMm);
+                int nSets = cols * rowsCnt * kBlock;
+                if (nSets > prob.upperBound) {
+                    // Cap cols/rows if somehow numerical slack exceeded upperBound
+                    nSets = std::min(nSets, prob.upperBound);
+                }
+
+                if (nSets > bestBlockN) {
+                    bestBlockN = nSets;
+                    bestTile = {kBlock, cols, rowsCnt, dxRep, dyRowRep, std::move(tileItems)};
+                }
+            }
+        }
+
+        if (bestBlockN > 0) {
+            // Stamp tiled interlocking blocks onto outState
+            outState = HFPRState(prob.L, prob.W, (int)prob.pieces.size());
+            int placedSets = 0;
+            for (int rc = 0; rc < bestTile.rowsCnt && placedSets + bestTile.kBlock <= prob.upperBound; ++rc) {
+                int rowOff = rc * bestTile.dyRowRep;
+                for (int cc = 0; cc < bestTile.cols && placedSets + bestTile.kBlock <= prob.upperBound; ++cc) {
+                    double xOff = cc * bestTile.dxRep;
+                    for (const auto& it : bestTile.tileItems) {
+                        addLiveItem(outState, it.typeIdx, it.varIdx, it.x + xOff, it.row + rowOff);
+                    }
+                    placedSets += bestTile.kBlock;
+                }
+            }
+            outState.grid.recomputeActiveMaxX();
+
+            // Greedily pack extra complete sets into remaining right & top margins
+            while (placedSets < prob.upperBound && !expired()) {
+                HFPRState trial = outState;
+                bool fit = true;
+                for (int ti : blockOrder) {
+                    for (int c = 0; c < prob.pieces[ti].quantity; ++c) {
+                        if (expired()) { fit = false; break; }
+                        if (!placeSingle(trial, ti, baseVarIdx[ti], 2, (double)prob.L, 0, nullptr)) {
+                            if (!placeSingle(trial, ti, extVarIdx[ti], 1, (double)prob.L, 0, nullptr)) {
+                                fit = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!fit) break;
+                }
+                if (!fit) break;
+                outState = std::move(trial);
+                placedSets++;
+            }
+            bestBlockN = placedSets;
+        }
+
+        // ---- Block Strategy Sub-mode B: Hexagonal Honeycomb Circle Lattice + Homogeneous Polygon Zones ----
+        // Optimal 2D packing (Thue's theorem ~90.69% density) whenever problem contains circles!
+        bool hasCircles = false;
+        for (const auto& pt : prob.pieces) if (pt.isCircle) hasCircles = true;
+        if (hasCircles && !expired()) {
+            auto tryHexZoneN = [&](int N, HFPRState& zSt) -> bool {
+                zSt = HFPRState(prob.L, prob.W, (int)prob.pieces.size());
+                double curLeftX = EDGE_PAD;
+
+                // 1. Pack each circle type in a tight Hexagonal Honeycomb column zone on the left
+                for (size_t ti = 0; ti < prob.pieces.size(); ++ti) {
+                    const auto& pt = prob.pieces[ti];
+                    if (!pt.isCircle) continue;
+                    int need = N * pt.quantity;
+                    double r = pt.radius;
+                    double sp = 2.0 * r + EXACT_GAP;
+                    double dy = sp * 0.8660254037844386; // sqrt(3)/2
+                    int hexRows = (2.0 * r + 2.0 * EDGE_PAD <= prob.W)
+                        ? (1 + (int)std::floor(((double)prob.W - 2.0 * EDGE_PAD - 2.0 * r) / dy))
+                        : 0;
+                    if (hexRows <= 0) return false;
+
+                    int placed = 0;
+                    double maxRight = curLeftX;
+                    for (int col = 0; placed < need; ++col) {
+                        for (int hr = 0; hr < hexRows && placed < need; ++hr) {
+                            double xMin = curLeftX + col * sp + ((hr & 1) ? 0.5 * sp : 0.0);
+                            double yMin = EDGE_PAD + hr * dy;
+                            if (xMin + 2.0 * r > prob.L - EDGE_PAD) return false;
+                            if (yMin + 2.0 * r > prob.W - EDGE_PAD) continue;
+                            addContinuousItem(zSt, (int)ti, 0, xMin, yMin);
+                            maxRight = std::max(maxRight, xMin + 2.0 * r);
+                            placed++;
+                        }
+                    }
+                    curLeftX = maxRight + EXACT_GAP;
+                }
+
+                // 2. Pack each polygon type tightly into remaining right fabric [curLeftX, L] x [0, W]
+                // Try direct rectangular grid zone first for high-fill polygons (fill > 94%), else slab probe!
+                for (int ti : blockOrder) {
+                    const auto& pt = prob.pieces[ti];
+                    if (pt.isCircle) continue;
+                    int need = N * pt.quantity;
+                    double remW = (double)prob.L - EDGE_PAD - curLeftX;
+                    if (remW <= 0) return false;
+
+                    // Pick orientation minimizing horizontal width consumed for 'need' pieces in pure column grid
+                    int bestVi = -1;
+                    double bestConsumedW = 1e18;
+                    int bestPerCol = 0;
+                    for (int vi : baseVarIdx[ti]) {
+                        const auto& sv = allVars[ti][vi];
+                        if (sv.h + 2 * EDGE_PAD > prob.W || sv.w > remW) continue;
+                        int perCol = 1 + (int)std::floor(((double)prob.W - 2.0 * EDGE_PAD - sv.h) / (sv.h + EXACT_GAP));
+                        if (perCol <= 0) continue;
+                        int cols = (need + perCol - 1) / perCol;
+                        double wUsed = sv.w + (cols - 1) * (sv.w + EXACT_GAP);
+                        if (wUsed <= remW && wUsed < bestConsumedW) {
+                            bestConsumedW = wUsed;
+                            bestVi = vi;
+                            bestPerCol = perCol;
+                        }
+                    }
+
+                    double bboxFill = pt.area / std::max(1.0, pt.origW * pt.origH);
+                    if (bestVi >= 0 && bboxFill > 0.90) {
+                        const auto& sv = allVars[ti][bestVi];
+                        int placed = 0;
+                        double maxRight = curLeftX;
+                        for (int col = 0; placed < need; ++col) {
+                            double xMin = curLeftX + col * (sv.w + EXACT_GAP);
+                            for (int rr = 0; rr < bestPerCol && placed < need; ++rr) {
+                                double yMin = EDGE_PAD + rr * (sv.h + EXACT_GAP);
+                                addContinuousItem(zSt, ti, bestVi, xMin, yMin);
+                                maxRight = std::max(maxRight, xMin + sv.w);
+                                placed++;
+                            }
+                        }
+                        // Also check if leftover top strip above the grid or right strip can absorb spillover
+                        curLeftX = maxRight + EXACT_GAP;
+                    } else {
+                        // General slab placement for irregular polygons
+                        std::vector<std::vector<double>> hints(allVars[ti].size(), std::vector<double>(zSt.grid.numRows, EDGE_PAD));
+                        for (int c = 0; c < need; ++c) {
+                            if (expired()) return false;
+                            if (!placeSingle(zSt, ti, baseVarIdx[ti], 1, (double)prob.L, 0, &hints)) {
+                                if (!placeSingle(zSt, ti, extVarIdx[ti], 1, (double)prob.L, 0, nullptr)) return false;
+                            }
+                        }
+                    }
+                }
+                zSt.grid.recomputeActiveMaxX();
+                return true;
+            };
+
+            // Binary search maximum N achievable by Hex-Circle + Zone-Block layout
+            int lo = bestBlockN + 1, hi = prob.upperBound;
+            while (lo <= hi && !expired()) {
+                int mid = (lo + hi) / 2;
+                HFPRState candSt;
+                if (tryHexZoneN(mid, candSt)) {
+                    bestBlockN = mid;
+                    outState = std::move(candSt);
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+        }
+
+        (void)rng;
+        return bestBlockN;
+    }
+
+    // ======================== STRATEGY 0C: BLOCK STRATEGY — PERIODIC LANE MOTIF TILING ========================
+    // Builds 1-, 2-, and 3-piece motifs (A, AA, AB, BA, ABA, BAB) across ALL orientations (including longest-edge & ±2°/±3°/±6°/±9°),
+    // scores each motif by its exact periodic repeat pitch m.step, tiles runs along skyline breakpoints,
+    // runs Leftward Difference-Constraint Graph Compaction, then fills deferred strips & small pieces!
+
+    void rateMotif(Motif& m) const {
+        double step = 0.0;
+        for (size_t s = 0; s < m.left.size(); ++s) {
+            if (!m.nonEmpty[s]) continue;
+            step = std::max(step, m.right[s] - m.left[s] + SLAB_GAP);
+        }
+        m.step = std::max(step, 1.0);
+        m.cost = (0.8 * m.step + 0.2 * m.w) * (m.h + SLAB_PITCH) / std::max(1.0, m.area);
+        m.need.clear();
+        for (const auto& p : m.parts) {
+            bool found = false;
+            for (auto& kv : m.need) {
+                if (kv.first == p.ti) { kv.second++; found = true; break; }
+            }
+            if (!found) m.need.push_back({p.ti, 1});
+        }
+    }
+
+    const std::vector<Motif>& getUnitMotifs(int ti) {
+        if (unitMotifCache.empty()) unitMotifCache.resize(prob.pieces.size());
+        if (!unitMotifCache[ti].empty()) return unitMotifCache[ti];
+
+        auto& list = unitMotifCache[ti];
+        const auto& vars = allVars[ti];
+        for (size_t vi = 0; vi < vars.size(); ++vi) {
+            const auto& sv = vars[vi];
+            if (sv.w > prob.L - 2.0 * EDGE_PAD || sv.h > prob.W - 2.0 * EDGE_PAD) continue;
+            Motif m;
+            m.w = sv.w;
+            m.h = sv.h;
+            m.area = prob.pieces[ti].area;
+            m.left = sv.left;
+            m.right = sv.right;
+            m.nonEmpty.resize(sv.bands.size(), 0);
+            for (size_t s = 0; s < sv.bands.size(); ++s) {
+                if (!sv.bands[s].empty()) m.nonEmpty[s] = 1;
+            }
+            m.parts.push_back({ti, (int)vi, 0.0, 0});
+            rateMotif(m);
+            list.push_back(std::move(m));
+        }
+        return list;
+    }
+
+    bool joinMotifs(const Motif& a, const Motif& b, int dy, double maxRatio, Motif& out) const {
+        int ar = std::max(0, -dy);
+        int br = std::max(0, dy);
+        double h = std::max(ar * SLAB_PITCH + a.h, br * SLAB_PITCH + b.h);
+        if (h > prob.W - 2.0 * EDGE_PAD) return false;
+
+        int aLen = (int)a.left.size();
+        int bLen = (int)b.left.size();
+        int end = std::min(aLen + ar, bLen + br);
+        double dx = 0.0;
+        for (int j = std::max(ar, br); j < end; ++j) {
+            int ja = j - ar, jb = j - br;
+            if (a.nonEmpty[ja] && b.nonEmpty[jb]) {
+                dx = std::max(dx, a.right[ja] + SLAB_GAP - b.left[jb]);
+            }
+        }
+        double w = std::max(a.w, b.w + dx);
+        double area = a.area + b.area;
+        if (w > prob.L - 2.0 * EDGE_PAD || w * h > maxRatio * area) return false;
+
+        int len = std::max(aLen + ar, bLen + br);
+        out.w = w;
+        out.h = h;
+        out.area = area;
+        out.left.assign(len, 1e18);
+        out.right.assign(len, -1e18);
+        out.nonEmpty.assign(len, 0);
+        for (int j = 0; j < len; ++j) {
+            int ja = j - ar, jb = j - br;
+            if (ja >= 0 && ja < aLen && a.nonEmpty[ja]) {
+                out.left[j] = std::min(out.left[j], a.left[ja]);
+                out.right[j] = std::max(out.right[j], a.right[ja]);
+                out.nonEmpty[j] = 1;
+            }
+            if (jb >= 0 && jb < bLen && b.nonEmpty[jb]) {
+                out.left[j] = std::min(out.left[j], b.left[jb] + dx);
+                out.right[j] = std::max(out.right[j], b.right[jb] + dx);
+                out.nonEmpty[j] = 1;
+            }
+        }
+        out.parts.clear();
+        out.parts.reserve(a.parts.size() + b.parts.size());
+        for (const auto& p : a.parts) out.parts.push_back({p.ti, p.vi, p.x, p.row + ar});
+        for (const auto& p : b.parts) out.parts.push_back({p.ti, p.vi, p.x + dx, p.row + br});
+        rateMotif(out);
+        return true;
+    }
+
+    const std::vector<Motif>& getMotifPatterns(int a, int b, int c,
+                                               const std::chrono::steady_clock::time_point& deadline) {
+        uint64_t key = ((uint64_t)(a + 1) << 20) | ((uint64_t)(b + 1) << 10) | (uint64_t)(c + 1);
+        auto it = motifLibCache.find(key);
+        if (it != motifLibCache.end()) return it->second;
+
+        static const std::vector<Motif> emptyVec;
+        const std::vector<Motif>& bases = (c >= 0) ? getMotifPatterns(a, b, -1, deadline) : getUnitMotifs(a);
+        const std::vector<Motif>& adds = getUnitMotifs(c >= 0 ? c : b);
+        if (bases.empty() || adds.empty()) return emptyVec;
+
+        std::unordered_map<int, Motif> bestByBin;
+        for (const auto& u : bases) {
+            if (std::chrono::steady_clock::now() >= deadline) return emptyVec;
+            for (const auto& v : adds) {
+                double mnH = std::min(u.h, v.h), mxH = std::max(u.h, v.h);
+                if (mnH < 0.56 * mxH) continue;
+                int delta = (int)std::lround((u.h - v.h) / SLAB_PITCH);
+                int shift = std::max(1, (int)std::lround(mnH * 0.08 / SLAB_PITCH));
+                int dys[5] = {0, delta, delta / 2, shift, -shift};
+                for (int di = 0; di < 5; ++di) {
+                    bool seenDy = false;
+                    for (int pj = 0; pj < di; ++pj) if (dys[pj] == dys[di]) { seenDy = true; break; }
+                    if (seenDy) continue;
+                    Motif m;
+                    if (!joinMotifs(u, v, dys[di], 2.1, m)) continue;
+                    int bin = (int)std::lround(m.h / 10.0);
+                    auto bi = bestByBin.find(bin);
+                    if (bi == bestByBin.end() || m.cost < bi->second.cost) bestByBin[bin] = std::move(m);
+                }
+            }
+        }
+        std::vector<Motif> list;
+        list.reserve(bestByBin.size());
+        for (auto& kv : bestByBin) list.push_back(std::move(kv.second));
+        std::sort(list.begin(), list.end(), [](const Motif& x, const Motif& y) { return x.cost < y.cost; });
+        if (list.size() > 8) list.resize(8);
+        auto res = motifLibCache.emplace(key, std::move(list));
+        return res.first->second;
+    }
+
+    // Leftward Difference-Constraint Graph Compaction (order-preserving across every 2mm slab row!)
+    void compactLeftConstraints(HFPRState& st, const std::chrono::steady_clock::time_point& deadline) {
+        size_t M = st.items.size();
+        if (M == 0) return;
+        int numRows = st.grid.numRows;
+
+        struct RowSeg { int idx; double lo, hi; };
+        std::vector<std::vector<RowSeg>> rowsSegs(numRows);
+        for (size_t i = 0; i < M; ++i) {
+            const auto& it = st.items[i];
+            const auto& sv = allVars[it.typeIdx][it.varIdx];
+            for (size_t s = 0; s < sv.bands.size(); ++s) {
+                int r = it.row + (int)s;
+                if (r < 0 || r >= numRows) continue;
+                for (const auto& sp : sv.bands[s]) {
+                    rowsSegs[r].push_back({(int)i, sp.lo, sp.hi});
+                }
+            }
+        }
+
+        std::vector<std::vector<std::pair<int, double>>> deps(M);
+        for (int r = 0; r < numRows; ++r) {
+            auto& line = rowsSegs[r];
+            if (line.size() < 2) continue;
+            std::sort(line.begin(), line.end(), [&](const RowSeg& a, const RowSeg& b) {
+                return (st.items[a.idx].x + a.lo) < (st.items[b.idx].x + b.lo);
+            });
+            for (size_t j = 1; j < line.size(); ++j) {
+                const auto& a = line[j - 1];
+                const auto& b = line[j];
+                if (a.idx == b.idx) continue;
+                double w = a.hi + SLAB_GAP - b.lo;
+                auto& dvec = deps[b.idx];
+                bool found = false;
+                for (auto& kv : dvec) {
+                    if (kv.first == a.idx) { if (w > kv.second) kv.second = w; found = true; break; }
+                }
+                if (!found) dvec.push_back({a.idx, w});
+            }
+        }
+
+        std::vector<int> ord(M);
+        std::iota(ord.begin(), ord.end(), 0);
+        std::sort(ord.begin(), ord.end(), [&](int a, int b) { return st.items[a].x < st.items[b].x; });
+
+        bool anyMoved = false;
+        for (int pass = 0; pass < 6 && std::chrono::steady_clock::now() < deadline; ++pass) {
+            bool moved = false;
+            for (int i : ord) {
+                double nx = EDGE_PAD;
+                for (const auto& kv : deps[i]) {
+                    nx = std::max(nx, st.items[kv.first].x + kv.second);
+                }
+                if (nx < st.items[i].x - 1e-6) {
+                    st.items[i].x = nx;
+                    moved = true;
+                    anyMoved = true;
+                    stats.compactionMoves++;
+                }
+            }
+            if (!moved) break;
+        }
+
+        if (anyMoved) {
+            st.grid.clear();
+            for (const auto& it : st.items) {
+                st.grid.addItem(it.uid, allVars[it.typeIdx][it.varIdx], it.x, it.row);
+            }
+            st.grid.recomputeActiveMaxX();
+        }
+    }
+
+    bool runPeriodicMotifTrial(int targetN, int iteration, HFPRState& outSt,
+                               const std::chrono::steady_clock::time_point& deadline, std::mt19937& rng) {
+        auto expired = [&]() { return std::chrono::steady_clock::now() >= deadline; };
+        uint64_t sig = ((uint64_t)targetN << 8) | (uint64_t)(iteration % 12);
+        if (periodicTried.count(sig)) return false;
+        periodicTried[sig] = true;
+
+        int K = (int)prob.pieces.size();
+        std::vector<int> ordered(K);
+        std::iota(ordered.begin(), ordered.end(), 0);
+        std::sort(ordered.begin(), ordered.end(), [&](int a, int b) {
+            return prob.pieces[a].area > prob.pieces[b].area;
+        });
+        double maxArea = prob.pieces[ordered[0]].area;
+
+        std::vector<int> heavy;
+        for (int ti : ordered) {
+            if (isMajorType[ti] && !prob.pieces[ti].isCircle && prob.pieces[ti].area >= 0.12 * maxArea) {
+                heavy.push_back(ti);
+            }
+        }
+        if (heavy.empty()) return false;
+        if (iteration % 3 == 2) std::reverse(heavy.begin(), heavy.end());
+
+        const int capTable[4] = {5, 3, 8, 2};
+        const double endWTable[4] = {0.24, 0.48, 0.12, 0.35};
+        int cap = capTable[iteration % 4];
+        double endW = endWTable[iteration % 4];
+
+        std::vector<int> remCount(K, 0);
+        for (int ti = 0; ti < K; ++ti) remCount[ti] = targetN * prob.pieces[ti].quantity;
+
+        int numRows = outSt.grid.numRows;
+        std::vector<double> edge(numRows, -SLAB_GAP);
+
+        for (int a : heavy) {
+            if (expired()) return false;
+            if (remCount[a] <= 0) continue;
+
+            std::vector<int> partners;
+            for (int b : heavy) {
+                if (b != a && remCount[b] > 0) {
+                    partners.push_back(b);
+                    if ((int)partners.size() >= 3) break;
+                }
+            }
+
+            std::vector<const Motif*> pool;
+            for (const auto& m : getUnitMotifs(a)) pool.push_back(&m);
+            for (const auto& m : getMotifPatterns(a, a, -1, deadline)) pool.push_back(&m);
+            for (int b : partners) {
+                if (expired()) return false;
+                for (const auto& m : getMotifPatterns(a, b, -1, deadline)) pool.push_back(&m);
+                for (const auto& m : getMotifPatterns(b, a, -1, deadline)) pool.push_back(&m);
+                if (iteration % 3 != 2) {
+                    for (const auto& m : getMotifPatterns(a, b, a, deadline)) pool.push_back(&m);
+                    for (const auto& m : getMotifPatterns(b, a, b, deadline)) pool.push_back(&m);
+                }
+            }
+
+            while (remCount[a] > 0 && !expired()) {
+                std::vector<int> breaks;
+                for (int r = 1; r < numRows; ++r) {
+                    if (std::fabs(edge[r] - edge[r - 1]) > 10.0) breaks.push_back(r);
+                }
+
+                const Motif* winM = nullptr;
+                double winX = 0.0, winCost = 1e18;
+                int winRow = 0, winRep = 0;
+                std::vector<int> starts;
+
+                for (const Motif* mp : pool) {
+                    if (expired()) return false;
+                    const Motif& m = *mp;
+                    int maxRep = cap;
+                    for (const auto& kv : m.need) {
+                        maxRep = std::min(maxRep, remCount[kv.first] / kv.second);
+                    }
+                    if (maxRep <= 0) continue;
+
+                    int ns = (int)m.left.size();
+                    int lastRow = (int)std::floor(((double)prob.W - 2.0 * EDGE_PAD - m.h) / SLAB_PITCH);
+                    if (lastRow < 0 || ns > numRows) continue;
+                    lastRow = std::min(lastRow, numRows - ns);
+
+                    starts.clear();
+                    starts.push_back(0);
+                    if (lastRow > 0) starts.push_back(lastRow);
+                    for (int r : breaks) {
+                        if (r <= lastRow) starts.push_back(r);
+                        int below = r - ns;
+                        if (below >= 0 && below <= lastRow) starts.push_back(below);
+                    }
+                    std::sort(starts.begin(), starts.end());
+                    starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+
+                    for (int row : starts) {
+                        double x = EDGE_PAD, prevSum = 0.0;
+                        for (int s = 0; s < ns; ++s) {
+                            if (!m.nonEmpty[s]) continue;
+                            double e = edge[row + s];
+                            x = std::max(x, e + SLAB_GAP - m.left[s]);
+                            prevSum += e;
+                        }
+                        if (x + m.w > prob.L - EDGE_PAD) continue;
+                        int reps = std::min(maxRep, 1 + (int)std::floor(((double)prob.L - EDGE_PAD - x - m.w) / m.step));
+                        if (reps < 1) continue;
+                        double dxLast = x + (reps - 1) * m.step;
+                        double rise = 0.0;
+                        for (int s = 0; s < ns; ++s) {
+                            if (!m.nonEmpty[s]) continue;
+                            rise += dxLast + m.right[s];
+                        }
+                        double cost = (rise - prevSum) * SLAB_PITCH / (m.area * reps)
+                                    + endW * (dxLast + m.w) / (double)prob.L
+                                    + 0.035 / (double)(m.parts.size() * reps);
+                        if (cost < winCost) {
+                            winCost = cost; winM = mp; winX = x; winRow = row; winRep = reps;
+                        }
+                    }
+                }
+                if (!winM) break;
+
+                const Motif& m = *winM;
+                for (int r = 0; r < winRep; ++r) {
+                    for (const auto& p : m.parts) {
+                        remCount[p.ti]--;
+                        addLiveItem(outSt, p.ti, p.vi, winX + r * m.step + p.x, winRow + p.row);
+                        stats.pairPlacements++;
+                    }
+                }
+                for (size_t s = 0; s < m.right.size(); ++s) {
+                    if (m.nonEmpty[s]) edge[winRow + s] = winX + (winRep - 1) * m.step + m.right[s];
+                }
+            }
+        }
+        if (expired()) return false;
+
+        // Global Leftward Difference-Constraint Compaction across all placed motif pieces!
+        compactLeftConstraints(outSt, deadline);
+
+        // Fill remaining pieces (unit area descending; deferred strips use min-x!)
+        std::vector<int> missing;
+        for (int ti : ordered) {
+            if (expired()) return false;
+            int need = remCount[ti];
+            if (need <= 0) continue;
+            int cm = isLongStrip[ti] ? 1 : 0;
+            std::vector<std::vector<double>> hints(allVars[ti].size(), std::vector<double>(numRows, EDGE_PAD));
+            for (int c = 0; c < need && !expired(); ++c) {
+                bool ok = placeSingle(outSt, ti, baseVarIdx[ti], 1, (double)prob.L, cm, &hints);
+                if (!ok && !expired()) ok = placeSingle(outSt, ti, extVarIdx[ti], 1, (double)prob.L, cm, nullptr);
+                if (!ok) {
+                    for (int r = c; r < need; ++r) missing.push_back(ti);
+                    break;
+                }
+            }
+        }
+        if (!missing.empty() && (int)missing.size() <= 16 && !expired()) {
+            // Fast 2D continuous squeeze + retry + short ALNS burst!
+            auto compDl = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(80));
+            double g = exactContinuousCompact(outSt, compDl, true);
+            if (g > 0.5) stats.continuousGainMm += g;
+            std::vector<int> still;
+            std::vector<bool> failedT(K, false);
+            for (int ti : missing) {
+                if (failedT[ti] || expired()) { still.push_back(ti); continue; }
+                int cm = isLongStrip[ti] ? 1 : 0;
+                bool ok = placeSingle(outSt, ti, extVarIdx[ti], 1, (double)prob.L, cm, nullptr);
+                if (!ok) { failedT[ti] = true; still.push_back(ti); }
+            }
+            missing = std::move(still);
+            if (!missing.empty() && !expired()) {
+                auto repDl = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(250));
+                double outE = 1e18;
+                if (tryGlobalUpwardExpand(outSt, missing, ordered, repDl, rng, outE)) missing.clear();
+            }
+        }
+        if (!missing.empty()) return false;
+        for (int ti = 0; ti < K; ++ti) {
+            if (outSt.typeCounts[ti] < targetN * prob.pieces[ti].quantity) return false;
+        }
+        return true;
+    }
+
+    // ======================== UPGRADE #2 & #4: Exact Continuous Vector Compaction + Multi-Direction Shake ========================
+    // Removes 1-2 mm slab-grid slack using exact Euclidean geometry (EXACT_GAP = 1.0015 mm) and slides
+    // continuously Left -> Down -> Left -> Up -> Left!
+    double exactContinuousCompact(HFPRState& st, const std::chrono::steady_clock::time_point& deadline,
+                                  bool allowInterior = false) {
+        size_t M = st.items.size();
+        if (M == 0) return 0.0;
+        double origMaxX = 0.0;
+        double totalShift = 0.0;
+
+        std::vector<ExactShape> shapes(M);
+        for (size_t i = 0; i < M; ++i) {
+            const auto& it = st.items[i];
+            const auto& sv = allVars[it.typeIdx][it.varIdx];
+            shapes[i] = ExactShape::fromPlacement(prob.pieces[it.typeIdx], sv.angle, it.x - sv.minX, it.y - sv.minY);
+            origMaxX = std::max(origMaxX, shapes[i].maxX);
+        }
+
+        // Spatial hash buckets for fast neighbor checks
+        constexpr int BUCKET = 250;
+        int bnx = prob.L / BUCKET + 2;
+        int bny = prob.W / BUCKET + 2;
+        std::vector<std::vector<int>> buckets((size_t)bnx * bny);
+        std::vector<int> stamp(M, 0);
+        int curStamp = 0;
+
+        auto addBucket = [&](int idx) {
+            const auto& s = shapes[idx];
+            int x0 = std::max(0, (int)std::floor((s.minX - 2.0) / BUCKET));
+            int x1 = std::min(bnx - 1, (int)std::floor((s.maxX + 2.0) / BUCKET));
+            int y0 = std::max(0, (int)std::floor((s.minY - 2.0) / BUCKET));
+            int y1 = std::min(bny - 1, (int)std::floor((s.maxY + 2.0) / BUCKET));
+            for (int y = y0; y <= y1; ++y)
+                for (int x = x0; x <= x1; ++x)
+                    buckets[(size_t)y * bnx + x].push_back(idx);
+        };
+        auto removeBucket = [&](int idx) {
+            const auto& s = shapes[idx];
+            int x0 = std::max(0, (int)std::floor((s.minX - 2.0) / BUCKET));
+            int x1 = std::min(bnx - 1, (int)std::floor((s.maxX + 2.0) / BUCKET));
+            int y0 = std::max(0, (int)std::floor((s.minY - 2.0) / BUCKET));
+            int y1 = std::min(bny - 1, (int)std::floor((s.maxY + 2.0) / BUCKET));
+            for (int y = y0; y <= y1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    auto& b = buckets[(size_t)y * bnx + x];
+                    for (size_t k = 0; k < b.size(); ++k) {
+                        if (b[k] == idx) { b[k] = b.back(); b.pop_back(); break; }
+                    }
+                }
+            }
+        };
+        for (size_t i = 0; i < M; ++i) addBucket((int)i);
+
+        auto isFreeAt = [&](int idx, double dx, double dy) -> bool {
+            const auto& s = shapes[idx];
+            double nMinX = s.minX + dx, nMaxX = s.maxX + dx;
+            double nMinY = s.minY + dy, nMaxY = s.maxY + dy;
+            if (nMinX < EDGE_PAD || nMaxX > prob.L - EDGE_PAD ||
+                nMinY < EDGE_PAD || nMaxY > prob.W - EDGE_PAD) return false;
+
+            // Build shifted shape
+            ExactShape shifted = s;
+            shifted.minX = nMinX; shifted.maxX = nMaxX;
+            shifted.minY = nMinY; shifted.maxY = nMaxY;
+            if (shifted.isCircle) {
+                shifted.cx += dx; shifted.cy += dy;
+            } else {
+                for (auto& p : shifted.poly.v) { p.x += dx; p.y += dy; }
+                for (auto& e : shifted.poly.edges) {
+                    e.a.x += dx; e.a.y += dy; e.b.x += dx; e.b.y += dy;
+                    e.minX += dx; e.maxX += dx; e.minY += dy; e.maxY += dy;
+                }
+                shifted.poly.minX = nMinX; shifted.poly.maxX = nMaxX;
+                shifted.poly.minY = nMinY; shifted.poly.maxY = nMaxY;
+            }
+
+            int x0 = std::max(0, (int)std::floor((nMinX - EXACT_GAP) / BUCKET));
+            int x1 = std::min(bnx - 1, (int)std::floor((nMaxX + EXACT_GAP) / BUCKET));
+            int y0 = std::max(0, (int)std::floor((nMinY - EXACT_GAP) / BUCKET));
+            int y1 = std::min(bny - 1, (int)std::floor((nMaxY + EXACT_GAP) / BUCKET));
+            ++curStamp;
+            for (int y = y0; y <= y1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    for (int nb : buckets[(size_t)y * bnx + x]) {
+                        if (nb == idx || stamp[nb] == curStamp) continue;
+                        stamp[nb] = curStamp;
+                        if (exactShapesConflict(shifted, shapes[nb], EXACT_GAP)) return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        auto applyShift = [&](int idx, double dx, double dy) {
+            removeBucket(idx);
+            st.items[idx].x += dx;
+            st.items[idx].y += dy;
+            auto& s = shapes[idx];
+            s.minX += dx; s.maxX += dx; s.minY += dy; s.maxY += dy;
+            if (s.isCircle) { s.cx += dx; s.cy += dy; }
+            else {
+                for (auto& p : s.poly.v) { p.x += dx; p.y += dy; }
+                for (auto& e : s.poly.edges) {
+                    e.a.x += dx; e.a.y += dy; e.b.x += dx; e.b.y += dy;
+                    e.minX += dx; e.maxX += dx; e.minY += dy; e.maxY += dy;
+                }
+                s.poly.minX = s.minX; s.poly.maxX = s.maxX;
+                s.poly.minY = s.minY; s.poly.maxY = s.maxY;
+            }
+            addBucket(idx);
+            totalShift += std::fabs(dx) + std::fabs(dy);
+            stats.continuousShifts++;
+        };
+
+        // Slide along unit direction (ux, uy) using exponential probe + binary search
+        auto slideDir = [&](int idx, double ux, double uy) {
+            double maxStep = (ux < 0) ? (shapes[idx].minX - EDGE_PAD)
+                           : (ux > 0) ? (prob.L - EDGE_PAD - shapes[idx].maxX)
+                           : (uy < 0) ? (shapes[idx].minY - EDGE_PAD)
+                           : (prob.W - EDGE_PAD - shapes[idx].maxY);
+            if (maxStep <= 0.05) return;
+
+            double lo = 0.0, hi = std::min(maxStep, 4.0);
+            // Exponentially expand while free (reaches far if a big gap opened!)
+            while (isFreeAt(idx, ux * hi, uy * hi)) {
+                lo = hi;
+                if (hi >= maxStep - 1e-6) break;
+                hi = std::min(maxStep, hi * 2.5);
+            }
+            if (lo < maxStep - 1e-6) {
+                for (int it = 0; it < 7; ++it) {
+                    double mid = 0.5 * (lo + hi);
+                    if (isFreeAt(idx, ux * mid, uy * mid)) lo = mid;
+                    else hi = mid;
+                }
+            }
+            if (lo > 0.04) applyShift(idx, ux * lo, uy * lo);
+        };
+
+        // Multi-direction gravity shake sequence: Left -> Down -> Left -> Up -> Left
+        const double dirs[5][2] = {{-1.0, 0.0}, {0.0, -1.0}, {-1.0, 0.0}, {0.0, 1.0}, {-1.0, 0.0}};
+        std::vector<int> ord(M);
+        std::iota(ord.begin(), ord.end(), 0);
+
+        for (int p = 0; p < 5; ++p) {
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            double ux = dirs[p][0], uy = dirs[p][1];
+            std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+                if (ux < 0) return shapes[a].minX < shapes[b].minX;
+                if (uy < 0) return shapes[a].minY < shapes[b].minY;
+                return shapes[a].maxY > shapes[b].maxY;
+            });
+            for (int idx : ord) {
+                if (std::chrono::steady_clock::now() >= deadline) break;
+                slideDir(idx, ux, uy);
+            }
+        }
+
+        double newMaxX = 0.0;
+        for (const auto& s : shapes) newMaxX = std::max(newMaxX, s.maxX);
+        if (newMaxX >= origMaxX - 0.5 && !(allowInterior && totalShift > 1.0)) return 0.0;
+
+        // Rebuild DynamicSlabGrid from continuously-compacted ExactShapes (strictly conservative via merged[r]!)
+        st.grid.clear();
+        for (size_t i = 0; i < M; ++i) {
+            auto& it = st.items[i];
+            const auto& es = shapes[i];
+            it.row = std::max(0, (int)std::lround((it.y - EDGE_PAD) / SLAB_PITCH));
+            it.rMin = std::max(0, (int)std::floor((es.minY - EDGE_PAD - SLAB_PAD) / SLAB_PITCH));
+            it.rMax = std::min(st.grid.numRows - 1, (int)std::ceil((es.maxY - EDGE_PAD + SLAB_PAD) / SLAB_PITCH) + 1);
+            st.grid.addWorldShape(it.uid, es);
+        }
+        st.grid.recomputeActiveMaxX();
+        return std::max(0.0, origMaxX - newMaxX);
+    }
+
+    // ======================== Skyline Beam HFPR (Width-4 Beam on Major Paired Layers + HFPR Evict/Rearrange) ========================
+    // Combines V3+'s diagonal paired beam precision on major panels (84°/264°, 96°/276°, 171°/351°)
+    // with HFPR's synchronized Frontier Eviction, Rearrange & Upward Re-Insertion Probe!
+    template <typename CommitFn>
+    int runBeamHFPR(HFPRState& st,
+                    const std::vector<int>& hierarchy,
+                    int initN,
+                    bool useDiag,
+                    bool deferStrips,
+                    int stride,
+                    double skyBias,
+                    const std::chrono::steady_clock::time_point& deadline,
+                    std::mt19937& rng,
+                    int currentBestN,
+                    CommitFn&& tryCommit,
+                    HFPRState* outNearSt = nullptr,
+                    std::vector<int>* outNearMiss = nullptr,
+                    double* outNearEnergy = nullptr) {
+        int K = (int)hierarchy.size();
+        if (K == 0 || initN <= 0) return 0;
+        auto expired = [&]() { return std::chrono::steady_clock::now() >= deadline; };
+
+        // Split hierarchy into major non-strip types (seeded by paired Beam) and remaining types (filled by HFPR)
+        std::vector<int> majorLayers, fillLayers;
+        for (int ti : hierarchy) {
+            if (isMajorType[ti] && !(deferStrips && isLongStrip[ti]) && !prob.pieces[ti].isCircle) {
+                majorLayers.push_back(ti);
+            } else {
+                fillLayers.push_back(ti);
+            }
+        }
+        if (majorLayers.empty()) {
+            return runFourPhaseHFPR(st, hierarchy, initN, 0, 0, true, useDiag, deferStrips, stride, skyBias,
+                                    deadline, rng, currentBestN, tryCommit);
+        }
+        // Sort fillLayers descending by unit area so deferred long strips (e.g. 456x42)
+        // claim unbroken top/bottom corridors BEFORE tiny fillers fragment those corridors!
+        std::sort(fillLayers.begin(), fillLayers.end(), [&](int a, int b) {
+            return prob.pieces[a].area > prob.pieces[b].area;
+        });
+
+        // Skip Skyline Beam when major group count is huge (e.g. 200+ sets where Block Strategy + ALNS dominates!)
+        int estGroups = 0;
+        for (int ti : majorLayers) estGroups += (initN * prob.pieces[ti].quantity + 1) / 2;
+        if (estGroups > 180) return 0;
+
+        // Build grouped units for a given N using majorLayers (paired same-type!)
+        auto buildBeamForN = [&](int targetN, HFPRState& outSt) -> bool {
+            struct Group { int ti; bool paired; };
+            std::vector<Group> groups;
+            for (int ti : majorLayers) {
+                int cnt = targetN * prob.pieces[ti].quantity;
+                const auto& plist = useDiag ? diagPairs[ti] : basePairs[ti];
+                bool canPair = !plist.empty();
+                for (int i = 0; i < cnt; ++i) {
+                    if (canPair && i + 1 < cnt) {
+                        groups.push_back({ti, true});
+                        ++i;
+                    } else {
+                        groups.push_back({ti, false});
+                    }
+                }
+            }
+
+            struct BeamNode {
+                std::vector<double> edge;
+                struct PlacedRec { int ti, vi; double x; int row; };
+                std::vector<PlacedRec> placed;
+                double loss = 0.0, area = 0.0, end = 0.0;
+                int missed = 0;
+            };
+
+            int numRows = st.grid.numRows;
+            std::vector<BeamNode> beam(1);
+            beam[0].edge.assign(numRows, -SLAB_GAP);
+
+            for (size_t gi = 0; gi < groups.size(); ++gi) {
+                if (expired()) return false;
+                const auto& grp = groups[gi];
+                int width = (gi < 18 || gi % 14 == 0) ? 4 : 1;
+                std::vector<BeamNode> next;
+
+                const auto& plist = useDiag ? diagPairs[grp.ti] : basePairs[grp.ti];
+                const auto& vlist = useDiag ? diagVarIdx[grp.ti] : baseVarIdx[grp.ti];
+
+                for (const auto& parent : beam) {
+                    struct Move {
+                        bool isPair;
+                        int idx; // pair index or var index
+                        double x;
+                        int row;
+                        double cost, rise, w;
+                    };
+                    std::vector<Move> moves;
+
+                    auto evalCandidate = [&](const SlabVariant& sv, bool isPair, int idx) {
+                        if (sv.w > prob.L - 2 * EDGE_PAD || sv.h > prob.W - 2 * EDGE_PAD) return;
+                        int maxRow = (int)std::floor(((double)prob.W - 2 * EDGE_PAD - sv.h) / SLAB_PITCH);
+                        int ns = (int)sv.left.size();
+                        struct RowCand { double x; int row; double rough; };
+                        std::vector<RowCand> rcands;
+
+                        for (int row = 0; row <= maxRow; row += stride) {
+                            if (row + ns > numRows) break;
+                            double x = EDGE_PAD, sumE = 0.0;
+                            int activeCnt = 0;
+                            for (int s = 0; s < ns; ++s) {
+                                if (sv.bands[s].empty()) continue;
+                                double e = parent.edge[row + s];
+                                x = std::max(x, e + SLAB_GAP - sv.left[s]);
+                                sumE += e;
+                                activeCnt++;
+                            }
+                            if (x + sv.w > prob.L - EDGE_PAD) continue;
+                            double rough = x + sv.w + skyBias * (x - (activeCnt ? sumE / activeCnt : 0.0));
+                            if (!rcands.empty() && row - rcands.back().row < std::max(2, ns / 4)) {
+                                if (rough < rcands.back().rough) rcands.back() = {x, row, rough};
+                            } else {
+                                rcands.push_back({x, row, rough});
+                            }
+                        }
+                        std::sort(rcands.begin(), rcands.end(), [](const RowCand& a, const RowCand& b) {
+                            return a.rough < b.rough;
+                        });
+                        int take = std::min((int)rcands.size(), 3);
+                        for (int k = 0; k < take; ++k) {
+                            double x = rcands[k].x, rough = rcands[k].rough;
+                            int row = rcands[k].row;
+                            double waste = 0.0, rise = 0.0;
+                            int contact = 0, frags = 0;
+                            bool prevGap = false;
+                            int activeCnt = 0;
+                            for (int s = 0; s < ns; ++s) {
+                                if (sv.bands[s].empty()) continue;
+                                double e = parent.edge[row + s];
+                                double sp = x + sv.left[s] - e - SLAB_GAP;
+                                if (sp < 3.0) contact++;
+                                if (sp > 3.0 && !prevGap) frags++;
+                                prevGap = (sp > 3.0);
+                                if (sp > 0.0) waste += sp * (sp < 20.0 ? 1.5 : 1.0);
+                                rise += (x + sv.right[s] - e);
+                                activeCnt++;
+                            }
+                            double bot = (row > 0 && !sv.bands[0].empty()) ? std::fabs(x + sv.right[0] - parent.edge[row - 1]) : 0.0;
+                            double top = (row + ns < numRows && !sv.bands[ns - 1].empty()) ? std::fabs(x + sv.right[ns - 1] - parent.edge[row + ns]) : 0.0;
+                            double cost = rough + (activeCnt ? (1.2 * waste - 14.0 * contact) / activeCnt : 0.0)
+                                        + 0.07 * (bot + top) + 4.0 * frags;
+                            moves.push_back({isPair, idx, x, row, cost, rise, sv.w});
+                        }
+                    };
+
+                    if (grp.paired) {
+                        for (size_t pi = 0; pi < plist.size(); ++pi) evalCandidate(plist[pi].combined, true, (int)pi);
+                    } else {
+                        for (int vi : vlist) evalCandidate(allVars[grp.ti][vi], false, vi);
+                    }
+
+                    std::sort(moves.begin(), moves.end(), [](const Move& a, const Move& b) { return a.cost < b.cost; });
+
+                    int kept = 0;
+                    int maxKeep = std::min(3, width);
+                    std::vector<int> sigs;
+                    for (const auto& mv : moves) {
+                        int sig = (mv.row / 12) * 1000 + (int)std::lround(mv.w / 10.0);
+                        if (std::find(sigs.begin(), sigs.end(), sig) != sigs.end()) continue;
+                        sigs.push_back(sig);
+
+                        BeamNode child;
+                        child.edge = parent.edge;
+                        child.placed = parent.placed;
+                        child.missed = parent.missed;
+                        if (mv.isPair) {
+                            const auto& pv = plist[mv.idx];
+                            const auto& comb = pv.combined;
+                            for (size_t s = 0; s < comb.right.size(); ++s) {
+                                if (!comb.bands[s].empty()) child.edge[mv.row + s] = mv.x + comb.right[s];
+                            }
+                            child.placed.push_back({grp.ti, pv.varA, mv.x + pv.offXA, mv.row + pv.offRowA});
+                            child.placed.push_back({grp.ti, pv.varB, mv.x + pv.offXB, mv.row + pv.offRowB});
+                        } else {
+                            const auto& sv = allVars[grp.ti][mv.idx];
+                            for (size_t s = 0; s < sv.right.size(); ++s) {
+                                if (!sv.bands[s].empty()) child.edge[mv.row + s] = mv.x + sv.right[s];
+                            }
+                            child.placed.push_back({grp.ti, mv.idx, mv.x, mv.row});
+                        }
+                        child.end = std::max(parent.end, mv.x + mv.w);
+                        child.area = parent.area + mv.rise * SLAB_PITCH;
+                        child.loss = child.area / prob.W + child.end * 0.2 + mv.cost * 0.045 + child.missed * (double)prob.L;
+                        next.push_back(std::move(child));
+                        if (++kept >= maxKeep) break;
+                    }
+                    if (kept == 0) {
+                        BeamNode missNode = parent;
+                        missNode.missed += grp.paired ? 2 : 1;
+                        missNode.loss += (double)prob.L;
+                        next.push_back(std::move(missNode));
+                    }
+                }
+                std::sort(next.begin(), next.end(), [](const BeamNode& a, const BeamNode& b) { return a.loss < b.loss; });
+                if ((int)next.size() > width) next.resize(width);
+                beam = std::move(next);
+            }
+
+            if (beam.empty()) return false;
+            const auto& top = beam[0];
+            outSt = HFPRState(prob.L, prob.W, (int)prob.pieces.size());
+            for (const auto& pr : top.placed) {
+                addLiveItem(outSt, pr.ti, pr.vi, pr.x, pr.row);
+                stats.pairPlacements++;
+            }
+            outSt.grid.recomputeActiveMaxX();
+            return top.missed == 0;
+        };
+
+        // Run Beam seeding for majorLayers, starting at initN
+        bool beamClean = buildBeamForN(initN, st);
+        int curN = initN;
+        for (int ti : majorLayers) {
+            curN = std::min(curN, st.typeCounts[ti] / prob.pieces[ti].quantity);
+        }
+        stats.phase1SeededN = curN;
+        if (verboseTrace && currentBestN > 0 && initN == currentBestN + 1 && !beamClean) {
+            std::cerr << "[HFPR Beam] target=" << initN << " major incomplete (curN=" << curN << ")\n";
+        }
+        if (curN <= 0) return 0;
+
+        // Trim any excess major pieces above curN
+        int lastMajorH = (int)majorLayers.size() - 1;
+        std::vector<int> beamHierarchy = majorLayers;
+        beamHierarchy.insert(beamHierarchy.end(), fillLayers.begin(), fillLayers.end());
+        evictOneFrontierSlice(st, beamHierarchy, lastMajorH, curN);
+
+        // Now fill deferred strips + small fillers; for long narrow strips (aspect >= 7:1),
+        // use costMode=1 (minimize x, not x+w!) so 456x42 strips slide HORIZONTALLY into edge cracks
+        // instead of standing vertically and eating up the right frontier!
+        std::vector<int> missingFill;
+        if (currentBestN > 0 && curN == currentBestN + 1) {
+            // Squeeze major columns continuously first (removes ~15-40 mm of 2mm-grid slack in ~15 ms!)
+            if (beamClean && !expired()) {
+                auto preCompDl = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(120));
+                double preGain = exactContinuousCompact(st, preCompDl, true);
+                if (preGain > 0.5) stats.continuousGainMm += preGain;
+            }
+            for (int h = (int)majorLayers.size(); h < K; ++h) {
+                if (expired()) return 0;
+                int tk = beamHierarchy[h];
+                int qk = prob.pieces[tk].quantity;
+                int fillCostMode = isLongStrip[tk] ? 1 : 0;
+                const auto& vlist = baseVarIdx[tk];
+                std::vector<std::vector<double>> hintsK(allVars[tk].size(), std::vector<double>(st.grid.numRows, EDGE_PAD));
+                int need = curN * qk;
+                for (int c = 0; c < need && !expired(); ++c) {
+                    bool ok = placeSingle(st, tk, vlist, 1, (double)prob.L, fillCostMode, &hintsK);
+                    if (!ok && !expired()) ok = placeSingle(st, tk, extVarIdx[tk], 1, (double)prob.L, fillCostMode, nullptr);
+                    if (!ok && useDiag && !expired()) ok = placeSingle(st, tk, diagVarIdx[tk], 2, (double)prob.L, fillCostMode, nullptr);
+                    if (!ok) {
+                        for (int rem = c; rem < need; ++rem) missingFill.push_back(tk);
+                        break;
+                    }
+                }
+            }
+            if (!missingFill.empty()) {
+                if (verboseTrace) {
+                    std::cerr << "[HFPR Beam] target=" << curN << " fill missing=" << missingFill.size() << " [";
+                    size_t showN = std::min<size_t>(missingFill.size(), 12);
+                    for (size_t mi = 0; mi < showN; ++mi) {
+                        if (mi) std::cerr << ",";
+                        std::cerr << prob.pieces[missingFill[mi]].id;
+                    }
+                    if (missingFill.size() > showN) std::cerr << ",+" << (missingFill.size() - showN) << " more";
+                    std::cerr << "] maxX=" << std::fixed << std::setprecision(1) << st.grid.activeMaxX << "\n";
+                }
+                // Try a fast exact continuous squeeze on the nearly-full layout before ALNS!
+                if ((int)missingFill.size() <= 24 && !expired()) {
+                    auto postCompDl = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(120));
+                    double postGain = exactContinuousCompact(st, postCompDl, true);
+                    if (postGain > 0.5) stats.continuousGainMm += postGain;
+                    std::vector<int> still;
+                    std::vector<bool> failedT(prob.pieces.size(), false);
+                    for (int tk : missingFill) {
+                        if (failedT[tk] || expired()) { still.push_back(tk); continue; }
+                        int cm = isLongStrip[tk] ? 1 : 0;
+                        bool ok = placeSingle(st, tk, extVarIdx[tk], 1, (double)prob.L, cm, nullptr);
+                        if (!ok && useDiag && !expired()) ok = placeSingle(st, tk, diagVarIdx[tk], 2, (double)prob.L, cm, nullptr);
+                        if (!ok) { failedT[tk] = true; still.push_back(tk); }
+                    }
+                    missingFill = std::move(still);
+                }
+                if (!missingFill.empty() && (int)missingFill.size() <= 24 && !expired()) {
+                    auto repairDl = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(650));
+                    double outE = 1e18;
+                    if (tryGlobalUpwardExpand(st, missingFill, beamHierarchy, repairDl, rng, outE)) {
+                        missingFill.clear();
+                    } else if (outNearSt && outNearMiss && outNearEnergy && !missingFill.empty()) {
+                        *outNearSt = st;
+                        *outNearMiss = missingFill;
+                        *outNearEnergy = outE;
+                    }
+                }
+                if (!missingFill.empty()) return 0;
+            }
+        } else {
+            // Full HFPR Phase 2 with Synchronized Frontier Eviction when exploring from scratch
+            for (int h = (int)majorLayers.size(); h < K; ++h) {
+                if (expired() || curN <= 0) return 0;
+                int tk = beamHierarchy[h];
+                int qk = prob.pieces[tk].quantity;
+                int fillCostMode = isLongStrip[tk] ? 1 : 0;
+                const auto& vlist = baseVarIdx[tk];
+                std::vector<std::vector<double>> hintsK(allVars[tk].size(), std::vector<double>(st.grid.numRows, EDGE_PAD));
+
+                while (st.typeCounts[tk] < curN * qk && !expired()) {
+                    bool ok = placeSingle(st, tk, vlist, 1, (double)prob.L, fillCostMode, &hintsK);
+                    if (!ok) ok = placeSingle(st, tk, extVarIdx[tk], 1, (double)prob.L, fillCostMode, nullptr);
+                    if (ok) continue;
+
+                    int placedSetsK = st.typeCounts[tk] / qk;
+                    int gapSets = curN - placedSetsK;
+                    int dropStep = (gapSets >= 6) ? std::max(1, gapSets / 3) : 1;
+                    curN -= dropStep;
+                    if (curN <= 0 || (currentBestN > 0 && curN < currentBestN)) return 0;
+                    double minEvictX = evictOneFrontierSlice(st, beamHierarchy, h, curN);
+                    for (size_t vi = 0; vi < hintsK.size(); ++vi) {
+                        double clampX = std::max(EDGE_PAD, minEvictX - allVars[tk][vi].w - SLAB_GAP - 2.0);
+                        for (double& hx : hintsK[vi]) hx = std::min(hx, clampX);
+                    }
+                }
+                if (st.typeCounts[tk] < curN * qk) return 0;
+            }
+        }
+
+        // Phase 3: Final Rearrange + Upward Probe (n -> n + 1)
+        if (!expired() && curN < prob.upperBound) {
+            double beforeX = st.grid.activeMaxX;
+            rearrangeState(st, 10, 2, deadline, rng);
+            if (st.grid.activeMaxX < beforeX - 0.5 || curN == currentBestN) {
+                if (tryUpwardReinsert(st, beamHierarchy, K - 1, 0, deadline)) curN++;
+            }
+        }
+
+        for (int ti : beamHierarchy) {
+            if (st.typeCounts[ti] < curN * prob.pieces[ti].quantity) return 0;
+        }
+        (void)tryCommit;
+        return curN;
+    }
+
+    // ======================== Skyline & Core 4-Phase HFPR ========================
+
     bool placeOnSkyline(HFPRState& st, std::vector<double>& edge, int typeIdx, int remainingCopies,
                         const std::vector<int>& varList, bool usePairs, bool useDiag,
                         int stride, double skyBias) {
@@ -569,14 +1997,12 @@ private:
             int maxRow = (int)std::floor(((double)prob.W - 2.0 * EDGE_PAD - sv.h) / SLAB_PITCH);
             int ns = (int)sv.left.size();
             bool found = false;
-            double bestCost = 1e18;
-            double bestX = 0.0;
+            double bestCost = 1e18, bestX = 0.0;
             int bestRow = 0;
 
             for (int row = 0; row <= maxRow; row += stride) {
                 if (row + ns > numRows) break;
-                double x = EDGE_PAD;
-                double sumEdge = 0.0;
+                double x = EDGE_PAD, sumEdge = 0.0;
                 int activeCnt = 0;
                 for (int s = 0; s < ns; ++s) {
                     if (sv.bands[s].empty()) continue;
@@ -587,7 +2013,6 @@ private:
                 }
                 if (x + sv.w > prob.L - EDGE_PAD) continue;
                 double avgEdge = activeCnt > 0 ? (sumEdge / activeCnt) : 0.0;
-                // Roughness + waste + contact reward (prevents jagged stairways!)
                 double rough = x + sv.w + skyBias * (x - avgEdge);
                 double waste = 0.0;
                 int contact = 0;
@@ -599,20 +2024,14 @@ private:
                 }
                 double cost = rough + (activeCnt > 0 ? (1.1 * waste - 12.0 * contact) / activeCnt : 0.0) + 1e-4 * row;
                 if (cost < bestCost) {
-                    bestCost = cost;
-                    bestX = x;
-                    bestRow = row;
-                    found = true;
+                    bestCost = cost; bestX = x; bestRow = row; found = true;
                 }
             }
             if (!found) return false;
-            outX = bestX;
-            outRow = bestRow;
-            outCost = bestCost;
+            outX = bestX; outRow = bestRow; outCost = bestCost;
             return true;
         };
 
-        // Try interlocked pairs first if enabled & >= 2 copies left
         if (usePairs && remainingCopies >= 2 && !pairList.empty()) {
             int bestPi = -1;
             double bestX = 0.0, bestCost = 1e18;
@@ -621,21 +2040,14 @@ private:
                 double px, pcost;
                 int prow;
                 if (evalSkyline(pairList[pi].combined, px, prow, pcost)) {
-                    if (pcost < bestCost) {
-                        bestCost = pcost;
-                        bestX = px;
-                        bestRow = prow;
-                        bestPi = (int)pi;
-                    }
+                    if (pcost < bestCost) { bestCost = pcost; bestX = px; bestRow = prow; bestPi = (int)pi; }
                 }
             }
             if (bestPi >= 0) {
                 const auto& pv = pairList[bestPi];
                 const auto& comb = pv.combined;
                 for (size_t s = 0; s < comb.right.size(); ++s) {
-                    if (!comb.bands[s].empty()) {
-                        edge[bestRow + s] = std::max(edge[bestRow + s], bestX + comb.right[s]);
-                    }
+                    if (!comb.bands[s].empty()) edge[bestRow + s] = std::max(edge[bestRow + s], bestX + comb.right[s]);
                 }
                 addLiveItem(st, typeIdx, pv.varA, bestX + pv.offXA, bestRow + pv.offRowA);
                 addLiveItem(st, typeIdx, pv.varB, bestX + pv.offXB, bestRow + pv.offRowB);
@@ -644,7 +2056,6 @@ private:
             }
         }
 
-        // Fallback to best single orientation on skyline
         int bestVi = -1;
         double bestX = 0.0, bestCost = 1e18;
         int bestRow = 0;
@@ -652,27 +2063,18 @@ private:
             double sx, scost;
             int srow;
             if (evalSkyline(allVars[typeIdx][vi], sx, srow, scost)) {
-                if (scost < bestCost) {
-                    bestCost = scost;
-                    bestX = sx;
-                    bestRow = srow;
-                    bestVi = vi;
-                }
+                if (scost < bestCost) { bestCost = scost; bestX = sx; bestRow = srow; bestVi = vi; }
             }
         }
         if (bestVi < 0) return false;
         const auto& sv = allVars[typeIdx][bestVi];
         for (size_t s = 0; s < sv.right.size(); ++s) {
-            if (!sv.bands[s].empty()) {
-                edge[bestRow + s] = std::max(edge[bestRow + s], bestX + sv.right[s]);
-            }
+            if (!sv.bands[s].empty()) edge[bestRow + s] = std::max(edge[bestRow + s], bestX + sv.right[s]);
         }
         addLiveItem(st, typeIdx, bestVi, bestX, bestRow);
         return true;
     }
 
-    // Synchronized Frontier Eviction across hierarchy[0 .. stageIdx] down to newTargetN sets.
-    // Returns minimum x among evicted items so monotonic row hints can be clamped safely instead of zeroed!
     double evictOneFrontierSlice(HFPRState& st, const std::vector<int>& hierarchy, int stageIdx, int newTargetN) {
         stats.evictions++;
         double minEvictedX = (double)prob.L;
@@ -685,13 +2087,10 @@ private:
             std::vector<std::pair<double, int>> cands;
             for (const auto& it : st.items) {
                 if (it.typeIdx == ti) {
-                    double rightEdge = it.x + allVars[ti][it.varIdx].w;
-                    cands.push_back({rightEdge, it.uid});
+                    cands.push_back({it.x + allVars[ti][it.varIdx].w, it.uid});
                 }
             }
-            std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
-                return a.first > b.first;
-            });
+            std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
 
             int removed = 0;
             for (const auto& c : cands) {
@@ -710,20 +2109,16 @@ private:
         return minEvictedX;
     }
 
-    // Phase 3 Rearrange: Fast Rightmost Frontier Compaction (using compact extVarIdx/fineVarIdx!)
     void rearrangeState(HFPRState& st, int maxPieces, int ruinPasses,
                         const std::chrono::steady_clock::time_point& deadline, std::mt19937& rng) {
         stats.rearrangePasses++;
         if (st.items.empty()) return;
 
-        // A. Pull rightmost frontier pieces leftward using extVarIdx (fast <= 10 orientations!)
         std::vector<int> uids;
         {
             std::vector<std::pair<double, int>> ranked;
             ranked.reserve(st.items.size());
-            for (const auto& it : st.items) {
-                ranked.push_back({it.x + allVars[it.typeIdx][it.varIdx].w, it.uid});
-            }
+            for (const auto& it : st.items) ranked.push_back({it.x + allVars[it.typeIdx][it.varIdx].w, it.uid});
             std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
             int take = std::min((int)ranked.size(), maxPieces);
             for (int i = 0; i < take; ++i) uids.push_back(ranked[i].second);
@@ -746,12 +2141,11 @@ private:
                 addLiveItem(st, orig.typeIdx, res.varIdx, res.x, res.row, res.regret);
                 stats.compactionMoves++;
             } else {
-                addLiveItem(st, orig.typeIdx, orig.varIdx, orig.x, orig.row, orig.regret);
+                addContinuousItem(st, orig.typeIdx, orig.varIdx, orig.x, orig.y, orig.regret);
             }
         }
         st.grid.recomputeActiveMaxX();
 
-        // B. Zero-Copy Frontier Ruin-and-Recreate (repack rightmost batch together without cloning grid!)
         for (int pass = 0; pass < ruinPasses; ++pass) {
             if (std::chrono::steady_clock::now() >= deadline) break;
             double beforeMaxX = st.grid.activeMaxX;
@@ -759,15 +2153,12 @@ private:
             std::vector<std::pair<double, int>> ranked;
             ranked.reserve(st.items.size());
             for (const auto& it : st.items) {
-                double rx = it.x + allVars[it.typeIdx][it.varIdx].w + (double)(rng() % 140);
-                ranked.push_back({rx, it.uid});
+                ranked.push_back({it.x + allVars[it.typeIdx][it.varIdx].w + (double)(rng() % 140), it.uid});
             }
             std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
 
             std::vector<LiveItem> savedOrig;
-            savedOrig.reserve(ruinSize);
             std::vector<int> removedTypes;
-            removedTypes.reserve(ruinSize);
             for (int i = 0; i < ruinSize; ++i) {
                 int uid = ranked[i].second;
                 for (size_t k = 0; k < st.items.size(); ++k) {
@@ -784,7 +2175,6 @@ private:
             });
 
             std::vector<int> addedUids;
-            addedUids.reserve(ruinSize);
             bool allBack = true;
             for (int ti : removedTypes) {
                 if (std::chrono::steady_clock::now() >= deadline) { allBack = false; break; }
@@ -803,24 +2193,19 @@ private:
                 }
             }
             if (!improved) {
-                // Undo in-place: remove addedUids and restore savedOrig
                 for (int uid : addedUids) {
                     for (size_t k = 0; k < st.items.size(); ++k) {
-                        if (st.items[k].uid == uid) {
-                            removeLiveItemByIndex(st, k);
-                            break;
-                        }
+                        if (st.items[k].uid == uid) { removeLiveItemByIndex(st, k); break; }
                     }
                 }
                 for (const auto& orig : savedOrig) {
-                    addLiveItem(st, orig.typeIdx, orig.varIdx, orig.x, orig.row, orig.regret);
+                    addContinuousItem(st, orig.typeIdx, orig.varIdx, orig.x, orig.y, orig.regret);
                 }
                 st.grid.activeMaxX = beforeMaxX;
             }
         }
     }
 
-    // Phase 3 Upward Re-Insertion Probe: try inserting 1 full slice across hierarchy[0 .. stageIdx]
     bool tryUpwardReinsert(HFPRState& st, const std::vector<int>& hierarchy, int stageIdx,
                            int costMode, const std::chrono::steady_clock::time_point& deadline) {
         stats.upwardProbes++;
@@ -851,8 +2236,6 @@ private:
         return true;
     }
 
-    // ======================== Core 4-Phase HFPR Algorithm ========================
-
     template <typename CommitFn>
     int runFourPhaseHFPR(HFPRState& st,
                          const std::vector<int>& hierarchy,
@@ -861,6 +2244,7 @@ private:
                          int seedMode,
                          bool usePairs,
                          bool useDiag,
+                         bool deferStrips,
                          int baseStride,
                          double skyBias,
                          const std::chrono::steady_clock::time_point& deadline,
@@ -875,23 +2259,16 @@ private:
             return useDiag ? diagVarIdx[ti] : baseVarIdx[ti];
         };
 
-        // ---------- PHASE 1: Seed N_init set-slices of largest piece type P_1 ----------
         int t0 = hierarchy[0];
         int q0 = prob.pieces[t0].quantity;
         int targetCopies0 = initN * q0;
-
-        // Track skyline edge if seedMode != 1 (also reusable for major layers!)
         std::vector<double> skyEdge(st.grid.numRows, -SLAB_GAP);
 
-        if (seedMode == 0 || seedMode == 2) {
+        if (seedMode == 0) {
             while (st.typeCounts[t0] < targetCopies0 && !expired()) {
                 int rem = targetCopies0 - st.typeCounts[t0];
-                bool ok = placeOnSkyline(st, skyEdge, t0, rem, getFastVars(t0),
-                                         usePairs && (seedMode == 0), useDiag, baseStride, skyBias);
-                if (!ok) {
-                    // Try hole-filling into DynamicSlabGrid before stopping Phase 1
-                    ok = placeSingle(st, t0, extVarIdx[t0], 2, (double)prob.L, costMode, nullptr);
-                    if (!ok) break;
+                if (!placeOnSkyline(st, skyEdge, t0, rem, getFastVars(t0), usePairs, useDiag, baseStride, skyBias)) {
+                    if (!placeSingle(st, t0, extVarIdx[t0], 2, (double)prob.L, costMode, nullptr)) break;
                 }
             }
         } else {
@@ -904,13 +2281,11 @@ private:
         }
 
         int curN = st.typeCounts[t0] / q0;
-        if (st.typeCounts[t0] > curN * q0) {
-            evictOneFrontierSlice(st, hierarchy, 0, curN);
-        }
+        if (st.typeCounts[t0] > curN * q0) evictOneFrontierSlice(st, hierarchy, 0, curN);
         stats.phase1SeededN = curN;
         if (curN <= 0) return 0;
 
-        // ---------- PHASE 1B: First-Set Anchor (Anytime validity: guarantee >= 1 complete set early!) ----------
+        // Phase 1B: First-Set Anchor
         if (currentBestN == 0 && K > 1) {
             while (curN >= 1 && !expired()) {
                 HFPRState anchorTrial = st;
@@ -940,11 +2315,10 @@ private:
             }
         }
 
-        // ---------- PHASE 2 & 3: Stage-by-Stage Balancing (k = 2 .. K), Fast Frontier Eviction, Rearrange & Upward Probe ----------
         auto syncSkylineFromGrid = [&]() {
             for (int r = 0; r < st.grid.numRows; ++r) {
-                const auto& line = st.grid.grid[r];
-                skyEdge[r] = line.empty() ? -SLAB_GAP : line.back().hi;
+                const auto& m = st.grid.merged[r];
+                skyEdge[r] = m.empty() ? -SLAB_GAP : m.back().hi;
             }
         };
 
@@ -954,13 +2328,14 @@ private:
             int qk = prob.pieces[tk].quantity;
             const auto& vlist = getFastVars(tk);
 
-            // Always rebuild skyEdge directly from live DynamicSlabGrid so skyline is NEVER stale!
-            bool trySkyline = (seedMode == 0) && isMajorType[tk] && usePairs && !(useDiag ? diagPairs[tk] : basePairs[tk]).empty();
+            bool trySkyline = (seedMode == 0) && isMajorType[tk] && !(deferStrips && isLongStrip[tk])
+                              && usePairs && !(useDiag ? diagPairs[tk] : basePairs[tk]).empty();
             if (trySkyline) syncSkylineFromGrid();
 
             std::vector<std::vector<double>> hintsK(allVars[tk].size(), std::vector<double>(st.grid.numRows, EDGE_PAD));
             int evictionsAtStage = 0;
 
+            int stageCostMode = (deferStrips && isLongStrip[tk]) ? 1 : costMode;
             while (st.typeCounts[tk] < curN * qk && !expired()) {
                 int rem = curN * qk - st.typeCounts[tk];
                 bool ok = false;
@@ -970,69 +2345,51 @@ private:
                     if (!ok) trySkyline = false;
                 }
                 if (!ok) {
-                    trySkyline = false; // Once hole-filling starts, do not use skyline until resynced!
-                    ok = placeSingle(st, tk, vlist, baseStride, (double)prob.L, costMode, &hintsK);
+                    trySkyline = false;
+                    ok = placeSingle(st, tk, vlist, baseStride, (double)prob.L, stageCostMode, &hintsK);
                 }
                 if (!ok) {
-                    // Quick extended orientation check (<= 10 angles, stride 2) before evicting
-                    ok = placeSingle(st, tk, extVarIdx[tk], 2, (double)prob.L, costMode, nullptr);
+                    ok = placeSingle(st, tk, extVarIdx[tk], 2, (double)prob.L, stageCostMode, nullptr);
                 }
                 if (ok) continue;
 
-                // Space ran out -> FAST Synchronized Frontier Eviction across P_1 .. P_{k-1}
-                // Adaptive step if far from balanced (e.g. gap >= 4 sets), strictly 1-by-1 near boundary
                 int placedSetsK = st.typeCounts[tk] / qk;
                 int gapSets = curN - placedSetsK;
                 int dropStep = (gapSets >= 6) ? std::max(1, gapSets / 3) : 1;
                 curN -= dropStep;
-                if (curN <= 0) return 0;
+                if (curN <= 0 || (currentBestN > 0 && curN < currentBestN)) return 0;
                 double minEvictX = evictOneFrontierSlice(st, hierarchy, h, curN);
                 evictionsAtStage += dropStep;
                 trySkyline = false;
 
-                // Clamp row hints back only to affected frontier region!
                 for (size_t vi = 0; vi < hintsK.size(); ++vi) {
                     double clampX = std::max(EDGE_PAD, minEvictX - allVars[tk][vi].w - SLAB_GAP - 2.0);
                     for (double& hx : hintsK[vi]) hx = std::min(hx, clampX);
                 }
-
-                // Early abort in restart passes if curN already dropped below currentBestN
-                if (currentBestN > 0 && curN < currentBestN) {
-                    return 0;
-                }
             }
 
-            if (curN <= 0) return 0;
-            if (st.typeCounts[tk] < curN * qk) return 0; // Timeout mid-stage -> incomplete
+            if (curN <= 0 || st.typeCounts[tk] < curN * qk) return 0;
 
-            // ---------- PHASE 3: Post-Stage Rearrange & Bounded Upward Re-Insertion Probe (n -> n + 1) ----------
-            // Trigger AFTER stage k balances at curN (exact Proposal flow!)
             if (isMajorType[tk] || h == K - 1) {
                 double beforeX = st.grid.activeMaxX;
                 rearrangeState(st, (h == K - 1) ? 10 : 6, (h == K - 1) ? 2 : 1, deadline, rng);
-
                 int maxProbes = (h == K - 1) ? 2 : 1;
                 for (int pr = 0; pr < maxProbes && curN < prob.upperBound && !expired(); ++pr) {
                     if (pr > 0 && st.grid.activeMaxX >= beforeX - 0.5) break;
                     if (tryUpwardReinsert(st, hierarchy, h, costMode, deadline)) {
                         curN++;
                         beforeX = st.grid.activeMaxX;
-                    } else {
-                        break;
-                    }
+                    } else break;
                 }
             }
         }
 
-        // Ensure all piece types have >= curN * quantity before returning
         for (int h = 0; h < K; ++h) {
             int ti = hierarchy[h];
             if (st.typeCounts[ti] < curN * prob.pieces[ti].quantity) return 0;
         }
         return curN;
     }
-
-    // ======================== Phase 4: Global ALNS Rearrange + Regret-Ordered Fill (n -> n + 1) ========================
 
     bool tryGlobalUpwardExpand(HFPRState& st,
                                std::vector<int>& missing,
@@ -1042,7 +2399,6 @@ private:
                                double& outBestEnergy) {
         (void)hierarchy;
         auto expired = [&]() { return std::chrono::steady_clock::now() >= deadline; };
-
         auto energy = [&](const std::vector<int>& miss) {
             double missArea = 0.0;
             for (int ti : miss) missArea += prob.pieces[ti].area;
@@ -1050,14 +2406,12 @@ private:
                    0.35 * ((double)miss.size() / std::max(1, prob.totalQty));
         };
 
-        // Regret-ordered hole-filling with per-call monotonic row hints (massive speedup for ALNS!)
         auto fillMissing = [&](HFPRState& work, std::vector<int>& todo, int stride, bool useFine) -> bool {
             std::sort(todo.begin(), todo.end(), [&](int a, int b) {
                 return prob.pieces[a].area > prob.pieces[b].area;
             });
             std::vector<int> stillMissing;
             std::vector<bool> typeFailed(prob.pieces.size(), false);
-            // Lazy per-type monotonic row hints (valid throughout fillMissing because we only ADD items!)
             std::vector<std::vector<std::vector<double>>> fillHints(prob.pieces.size());
 
             while (!todo.empty()) {
@@ -1078,13 +2432,11 @@ private:
                         fillHints[ti].assign(allVars[ti].size(), std::vector<double>(work.grid.numRows, EDGE_PAD));
                     }
                     const auto& vlist = useFine ? fineVarIdx[ti] : extVarIdx[ti];
-                    auto res = work.grid.probeVariants(allVars[ti], vlist, stride, (double)prob.L, 0, 1e-4, &fillHints[ti]);
-                    if (!res.found) {
-                        typeFailed[ti] = true;
-                    } else if (winPos < 0 || res.regret > bestRegret) {
-                        winPos = (int)j;
-                        winRes = res;
-                        bestRegret = res.regret;
+                    int cMode = isLongStrip[ti] ? 1 : 0;
+                    auto res = work.grid.probeVariants(allVars[ti], vlist, stride, (double)prob.L, cMode, 1e-4, &fillHints[ti]);
+                    if (!res.found) typeFailed[ti] = true;
+                    else if (winPos < 0 || res.regret > bestRegret) {
+                        winPos = (int)j; winRes = res; bestRegret = res.regret;
                     }
                 }
                 if (winPos < 0) {
@@ -1118,7 +2470,7 @@ private:
         double workE = energy(workMiss), champE = workE;
         std::uniform_real_distribution<double> u01(0.0, 1.0);
 
-        for (int iter = 0; iter < 14 && !workMiss.empty() && !expired(); ++iter) {
+        for (int iter = 0; iter < 24 && !workMiss.empty() && !expired(); ++iter) {
             int op = 0;
             double bestUcb = -1.0;
             for (int a = 0; a < 4; ++a) {
@@ -1134,7 +2486,7 @@ private:
 
             int pivotIdx = (int)(rng() % trial.items.size());
             double pivX = trial.items[pivotIdx].x;
-            double pivY = trial.items[pivotIdx].row * SLAB_PITCH;
+            double pivY = trial.items[pivotIdx].y;
 
             int focusTi = trialMiss[0];
             double fw = allVars[focusTi][0].w, fh = allVars[focusTi][0].h;
@@ -1145,14 +2497,13 @@ private:
             ranked.reserve(trial.items.size());
             for (const auto& it : trial.items) {
                 const auto& sv = allVars[it.typeIdx][it.varIdx];
-                double iy = it.row * SLAB_PITCH;
                 double k = 0.0;
                 if (op == 0) k = (double)prob.L - (it.x + sv.w) + u01(rng) * 120.0;
-                else if (op == 1) k = std::hypot(it.x - pivX, iy - pivY);
+                else if (op == 1) k = std::hypot(it.x - pivX, it.y - pivY);
                 else if (op == 2) k = prob.pieces[it.typeIdx].area * (0.1 + u01(rng));
                 else {
                     double dx = std::max({0.0, tx - (it.x + sv.w), it.x - (tx + fw)});
-                    double dy = std::max({0.0, ty - (iy + sv.h), iy - (ty + fh)});
+                    double dy = std::max({0.0, ty - (it.y + sv.h), it.y - (ty + fh)});
                     k = std::hypot(dx, dy) + u01(rng) * 15.0;
                 }
                 ranked.push_back({k, it.uid});
@@ -1229,7 +2580,7 @@ private:
                 po.typeIdx = (int)ti;
                 po.angle = sv.angle;
                 po.tx = it->x - sv.minX;
-                po.ty = (it->row * SLAB_PITCH + EDGE_PAD) - sv.minY;
+                po.ty = it->y - sv.minY;
                 out.push_back(po);
             }
         }

@@ -395,7 +395,7 @@ function createV3(d,types,api,stats,deadline,seed,plus=false){
     stats.missing={}
     return state.placed
   }
-  return {search,angles,slot(a){
+  return {search,angles,tools:{shape,diagonal,fill,major,rows,pitch,gap,orientations},slot(a){
     const list=angles(a.t,true),i=list.indexOf(a.v)
     return i>=0?i:list.length+diagonal(a.t).indexOf(a.v)-4
   }}

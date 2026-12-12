@@ -4,10 +4,10 @@ import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { inspect, read } = require('../FabricLab-V3-Plus/FabricLab-V3/cli.cjs');
+const { inspect, read } = require('../FabricLab-V4/cli.cjs');
 
 const SOLVER_BIN = path.join('bin', 'hfpr_solver.exe');
-const SAMPLES_DIR = path.join('FabricLab-V3-Plus', 'FabricLab-V3', 'samples');
+const SAMPLES_DIR = path.join('FabricLab-V4', 'samples');
 const OUT_DIR = path.join('outputs', 'hfpr_bench');
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
@@ -15,15 +15,16 @@ const timeSec = Number(process.argv[2] || 5);
 const ids = process.argv.slice(3);
 const targetIds = ids.length ? ids : ['000009', '000003', '000000', '000015', '000042'];
 
-// Load FabricLab-V3 reference results from benchmark.jsonl for side-by-side comparison
+// Load FabricLab-V4 reference results (5s V3+ and V4) for side-by-side comparison
 const refMap = new Map();
-const refFile = path.resolve('FabricLab-V3-Plus/FabricLab-V3/benchmark.jsonl');
+const refFile = path.resolve('FabricLab-V4/results/5s/report.jsonl');
 if (fs.existsSync(refFile)) {
   for (const line of fs.readFileSync(refFile, 'utf8').split(/\r?\n/)) {
     if (!line.trim()) continue;
     const obj = JSON.parse(line);
-    if (!refMap.has(obj.id)) refMap.set(obj.id, {});
-    refMap.get(obj.id)[obj.mode] = obj;
+    const id = (obj.name || '').replace(/^set_/, '').replace(/\.json$/, '');
+    if (!refMap.has(id)) refMap.set(id, {});
+    refMap.get(id)[obj.mode] = obj;
   }
 }
 
@@ -62,15 +63,15 @@ for (const tc of edgeCases) {
   if (checked.n !== res.n) throw new Error(`Mismatch on ${tc.name}: solver=${res.n}, checker=${checked.n}`);
   if (tc.name !== 'impossible_oversized' && checked.n < 1) throw new Error(`Expected n>=1 on ${tc.name}`);
   if (tc.name === 'impossible_oversized' && checked.n !== 0) throw new Error(`Expected n=0 on ${tc.name}`);
-  console.log(`  PASS ${tc.name}: n=${checked.n}, util=${(checked.utilization*100).toFixed(2)}% (FabricLab-V3 checker OK)`);
+  console.log(`  PASS ${tc.name}: n=${checked.n}, util=${(checked.utilization*100).toFixed(2)}% (FabricLab-V4 checker OK)`);
 }
 
 // 2. Benchmark on the 5 official sample sets
-console.log(`\n=== 2. Benchmarking HFPR (${timeSec}s) vs FabricLab-V3 (5s ref) ===`);
-console.log('ID     | Upper | HFPR n (util%)    | V2 hybrid (5s) | V3 (5s) | Time(s) | Checker');
-console.log('-------|-------|-------------------|----------------|---------|---------|--------');
+console.log(`\n=== 2. Benchmarking HFPR (${timeSec}s) vs FabricLab-V4 (5s ref) ===`);
+console.log('ID     | Upper | HFPR n (util%)    | V3+ (5s)       | V4 (5s)        | Time(s) | Checker');
+console.log('-------|-------|-------------------|----------------|----------------|---------|--------');
 
-let totalWA_hfpr = 0, totalWA_v2 = 0, totalWA_v3 = 0;
+let totalWA_hfpr = 0, totalWA_v3p = 0, totalWA_v4 = 0;
 
 for (const id of targetIds) {
   const inF = path.join(SAMPLES_DIR, `set_${id}.json`);
@@ -91,19 +92,19 @@ for (const id of targetIds) {
   totalWA_hfpr += checked.wa;
 
   const ref = refMap.get(id) || {};
-  const v2n = ref.hybrid ? `${ref.hybrid.n} (${(ref.hybrid.utilization*100).toFixed(1)}%)` : '-';
-  const v3n = ref.v3 ? `${ref.v3.n} (${(ref.v3.utilization*100).toFixed(1)}%)` : '-';
-  if (ref.hybrid) totalWA_v2 += ref.hybrid.wa;
-  if (ref.v3) totalWA_v3 += ref.v3.wa;
+  const v3pn = ref.v3plus ? `${ref.v3plus.n} (${(ref.v3plus.utilization*100).toFixed(1)}%)` : '-';
+  const v4n = ref.v4 ? `${ref.v4.n} (${(ref.v4.utilization*100).toFixed(1)}%)` : '-';
+  if (ref.v3plus) totalWA_v3p += ref.v3plus.wa;
+  if (ref.v4) totalWA_v4 += ref.v4.wa;
 
   console.log(
     `${id} | ${String(res.upper).padStart(5)} | ` +
     `${String(checked.n).padStart(2)} (${(checked.utilization*100).toFixed(2).padStart(5)}%)      | ` +
-    `${v2n.padEnd(14)} | ${v3n.padEnd(7)} | ` +
+    `${v3pn.padEnd(14)} | ${v4n.padEnd(14)} | ` +
     `${wallSec.toFixed(2).padStart(7)} | PASS`
   );
   console.log(`       -> stats: ${JSON.stringify(res.stats)}`);
 }
 
-console.log('-------------------------------------------------------------------------------');
-console.log(`Total WA (mm^2): HFPR = ${totalWA_hfpr.toFixed(1)} | V2 hybrid(5s) = ${totalWA_v2.toFixed(1)} | V3(5s) = ${totalWA_v3.toFixed(1)}`);
+console.log('--------------------------------------------------------------------------------------');
+console.log(`Total WA (mm^2): HFPR = ${totalWA_hfpr.toFixed(1)} | V3+(5s) = ${totalWA_v3p.toFixed(1)} | V4(5s) = ${totalWA_v4.toFixed(1)}`);

@@ -182,6 +182,7 @@ public:
     int W = 1500;
     int numRows = 0;
     std::vector<std::vector<OccInterval>> grid;
+    std::vector<std::vector<Span>> merged; // Strictly disjoint & sorted by both lo and hi (safe even for continuous shapes!)
     std::vector<double> maxFreeWidth;
     double activeMaxX = 0.0;
 
@@ -189,31 +190,39 @@ public:
     DynamicSlabGrid(int fabricL, int fabricW) : L(fabricL), W(fabricW) {
         numRows = (int)std::ceil(W / SLAB_PITCH) + 5;
         grid.resize(numRows);
+        merged.resize(numRows);
         maxFreeWidth.assign(numRows, (double)L);
         activeMaxX = 0.0;
     }
 
     void clear() {
         for (auto& line : grid) line.clear();
+        for (auto& m : merged) m.clear();
         std::fill(maxFreeWidth.begin(), maxFreeWidth.end(), (double)L);
         activeMaxX = 0.0;
     }
 
     inline void recomputeRowFree(int r) {
         const auto& line = grid[r];
+        auto& m = merged[r];
+        m.clear();
         if (line.empty()) {
             maxFreeWidth[r] = (double)L;
             return;
         }
-        double bestFree = line[0].lo - SLAB_GAP;
-        double curRight = line[0].hi;
+        m.push_back({line[0].lo, line[0].hi});
         for (size_t i = 1; i < line.size(); ++i) {
-            if (line[i].lo > curRight) {
-                bestFree = std::max(bestFree, line[i].lo - curRight - 2.0 * SLAB_GAP);
+            if (line[i].lo <= m.back().hi + 1e-9) {
+                if (line[i].hi > m.back().hi) m.back().hi = line[i].hi;
+            } else {
+                m.push_back({line[i].lo, line[i].hi});
             }
-            curRight = std::max(curRight, line[i].hi);
         }
-        bestFree = std::max(bestFree, (double)L - curRight - SLAB_GAP);
+        double bestFree = m[0].lo - SLAB_GAP;
+        for (size_t i = 1; i < m.size(); ++i) {
+            bestFree = std::max(bestFree, m[i].lo - m[i - 1].hi - 2.0 * SLAB_GAP);
+        }
+        bestFree = std::max(bestFree, (double)L - m.back().hi - SLAB_GAP);
         maxFreeWidth[r] = std::max(0.0, bestFree);
     }
 
@@ -237,9 +246,89 @@ public:
         activeMaxX = std::max(activeMaxX, x + sv.w);
     }
 
+    // Project any continuously-placed ExactShape (e.g. after exact vector compaction or Block Strategy)
+    // onto the exact same world slab rows: row r covers y in [(r-1)*SLAB_PITCH - SLAB_PAD + EDGE_PAD, r*SLAB_PITCH + SLAB_PAD + EDGE_PAD].
+    void addWorldShape(int itemUid, const ExactShape& es) {
+        int rMin = std::max(0, (int)std::floor((es.minY - EDGE_PAD - SLAB_PAD) / SLAB_PITCH));
+        int rMax = std::min(numRows - 1, (int)std::ceil((es.maxY - EDGE_PAD + SLAB_PAD) / SLAB_PITCH) + 1);
+        std::vector<Span> spans;
+        std::vector<double> crossX;
+
+        for (int r = rMin; r <= rMax; ++r) {
+            double loY = (r - 1) * SLAB_PITCH - SLAB_PAD + EDGE_PAD;
+            double hiY = r * SLAB_PITCH + SLAB_PAD + EDGE_PAD;
+            if (es.maxY < loY || es.minY > hiY) continue;
+            spans.clear();
+
+            if (es.isCircle) {
+                double dy = std::max({0.0, loY - es.cy, es.cy - hiY});
+                if (dy <= es.r + 1e-12) {
+                    double dx = std::sqrt(std::max(0.0, es.r * es.r - dy * dy));
+                    spans.push_back({es.cx - dx, es.cx + dx});
+                }
+            } else {
+                const auto& v = es.poly.v;
+                size_t n = v.size();
+                for (size_t i = 0; i < n; ++i) {
+                    double x1 = v[i].x, y1 = v[i].y;
+                    double x2 = v[(i + 1) % n].x, y2 = v[(i + 1) % n].y;
+                    if (y1 > y2) { std::swap(x1, x2); std::swap(y1, y2); }
+                    if (y1 > hiY || y2 < loY) continue;
+                    double xa = (y1 == y2) ? x1 : x1 + (x2 - x1) * (std::max(y1, loY) - y1) / (y2 - y1);
+                    double xb = (y1 == y2) ? x2 : x1 + (x2 - x1) * (std::min(y2, hiY) - y1) / (y2 - y1);
+                    spans.push_back({std::min(xa, xb), std::max(xa, xb)});
+                }
+                double sampleYs[3] = {
+                    loY + 0.25 * (hiY - loY),
+                    0.5 * (loY + hiY),
+                    loY + 0.75 * (hiY - loY)
+                };
+                for (double sy : sampleYs) {
+                    if (sy < es.minY || sy > es.maxY) continue;
+                    crossX.clear();
+                    for (size_t i = 0; i < n; ++i) {
+                        double x1 = v[i].x, y1 = v[i].y;
+                        double x2 = v[(i + 1) % n].x, y2 = v[(i + 1) % n].y;
+                        if (y1 > y2) { std::swap(x1, x2); std::swap(y1, y2); }
+                        if (y1 <= sy && y2 > sy) {
+                            crossX.push_back(x1 + (x2 - x1) * (sy - y1) / (y2 - y1));
+                        }
+                    }
+                    if (crossX.size() >= 2) {
+                        std::sort(crossX.begin(), crossX.end());
+                        for (size_t k = 0; k + 1 < crossX.size(); k += 2) {
+                            spans.push_back({crossX[k], crossX[k + 1]});
+                        }
+                    }
+                }
+            }
+            if (spans.empty()) continue;
+            std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) { return a.lo < b.lo; });
+            // Merge overlapping spans of this piece before inserting
+            std::vector<Span> merged;
+            merged.push_back(spans[0]);
+            for (size_t k = 1; k < spans.size(); ++k) {
+                if (spans[k].lo <= merged.back().hi + 1e-8) merged.back().hi = std::max(merged.back().hi, spans[k].hi);
+                else merged.push_back(spans[k]);
+            }
+            auto& line = grid[r];
+            for (const auto& sp : merged) {
+                auto it = std::lower_bound(line.begin(), line.end(), sp.lo,
+                    [](const OccInterval& o, double val) { return o.lo < val; });
+                line.insert(it, {sp.lo, sp.hi, itemUid});
+            }
+            recomputeRowFree(r);
+        }
+        activeMaxX = std::max(activeMaxX, es.maxX);
+    }
+
     void removeItem(int itemUid, int row, int numSlabs) {
-        int r0 = std::max(0, row);
-        int r1 = std::min(numRows - 1, row + numSlabs - 1);
+        removeItemRange(itemUid, row, row + numSlabs - 1);
+    }
+
+    void removeItemRange(int itemUid, int rMin, int rMax) {
+        int r0 = std::max(0, rMin);
+        int r1 = std::min(numRows - 1, rMax);
         for (int r = r0; r <= r1; ++r) {
             auto& line = grid[r];
             auto newEnd = std::remove_if(line.begin(), line.end(),
@@ -253,8 +342,8 @@ public:
 
     void recomputeActiveMaxX() {
         double mx = 0.0;
-        for (const auto& line : grid) {
-            for (const auto& o : line) mx = std::max(mx, o.hi);
+        for (const auto& m : merged) {
+            if (!m.empty() && m.back().hi > mx) mx = m.back().hi;
         }
         activeMaxX = mx;
     }
@@ -273,7 +362,7 @@ public:
             int s = order[j];
             int r = row + s;
             if (r < 0 || r >= numRows) return 1e18;
-            const auto& line = grid[r];
+            const auto& line = merged[r];
             if (line.empty()) {
                 ++j;
                 continue;

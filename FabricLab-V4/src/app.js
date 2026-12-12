@@ -7,12 +7,13 @@ function views(t){
   return t.views??=FabricSolver.orientations(t).concat(FabricSolver.variants(t,[-.5,.5,-.1,.1,-3,3,-6,6,-9,9].flatMap(delta=>
     t.variants.map(v=>v.angle+delta*Math.PI/180))))
 }
+let compareActive=false
 let worker,input,types,qty,timeline=[],selected=0,filter=null,playback=false,tick,follow=true,seconds
 const url=URL.createObjectURL(new Blob([workerSource],{type:'text/javascript'}))
 const current=()=>timeline[selected]
 function pause(){clearInterval(tick);$('play').textContent='▶ Phát';tick=null}
 function stop(){
-  worker?.terminate();worker=null
+  worker?.terminate();worker=null;compareActive=false;setCompareLabel()
   $('run').textContent='▶ Chạy lại'
   $('mode').disabled=$('budget').disabled=false
 }
@@ -28,20 +29,21 @@ function clearView(){
   for(const id of ['download','steps','first','last'])$(id).disabled=true
   for(const id of ['legend','fabric','history'])$(id).replaceChildren()
 }
-const methods={hfpr_anchor:'HFPR · Neo bộ đầu',hfpr:'HFPR · Phân tầng & Thu hồi',hfpr_diag:'HFPR · Xếp chéo & Thu hồi',hfpr_expand:'HFPR · Rearrange + Mở rộng',diagonal:'V3+ · Xếp chéo',v3:'V3 · Beam + chèn',imported:'Tệp đã kiểm tra',base:'Xếp hàng',contour:'Đường viền',holes:'Lấp hốc',alns:'Sửa vùng'}
+const methods={hfpr_block:'HFPR · Block Strategy',hfpr_anchor:'HFPR · Neo bộ đầu',hfpr:'HFPR · Phân tầng & Thu hồi',hfpr_diag:'HFPR · Beam chéo & Thu hồi',hfpr_expand:'HFPR · Nén liên tục & Mở rộng',v4:'V4 · Cụm lặp',diagonal:'V3+ · Xếp chéo',v3:'V3 · Beam + chèn',imported:'Tệp đã kiểm tra',base:'Xếp hàng',contour:'Đường viền',holes:'Lấp hốc',alns:'Sửa vùng'}
 function updateStats(s){
   $('learning').hidden=$('mode').value==='contour'
   $('pipeline').hidden=s.beam===undefined
   if(s.hfpr){
-    const stages={'Gieo khung P1':s.seeded,'Thu hồi biên':s.evictions,'Lần Rearrange':s.rearrange,'Tăng bộ ngược':s.upwardGains,'Cặp lồng nhau':s.pairUses,'Mảnh đã nén':s.compacted}
+    const stages={'Block Strategy':s.blockN||0,'Gieo khung P1':s.seeded,'Thu hồi biên':s.evictions,'Lần Rearrange':s.rearrange,'Tăng bộ ngược':s.upwardGains,'Nén liên tục (mm)':Math.round(s.contGainMm||0)}
     $('stages').replaceChildren(...Object.entries(stages).map(([key,n])=>{
       const box=document.createElement('div'),num=document.createElement('strong')
       num.textContent=fmt(n);box.append(key,num);return box
     }))
     const miss=Object.entries(s.missing).map(([id,n])=>id+' × '+n).join(' · ')
-    $('blocked').textContent=miss?'Pha 4 HFPR đang tìm cách chèn thêm +1 bộ — còn thiếu: '+miss:'HFPR đang chạy các pha Gieo khung → Thu hồi biên phải → Rearrange → Thăm dò tăng bộ.'
+    $('blocked').textContent=miss?'Pha 4 HFPR đang tìm cách chèn thêm +1 bộ — còn thiếu: '+miss:'HFPR đang chạy Block Strategy → Beam xoay chéo 4 góc phần tư → Thu hồi biên phải → Nén liên tục đa hướng → Mở rộng ALNS.'
   }else if(s.beam!==undefined){
     const stages={'Cấu hình cặp':s.pairs,'Nhánh đã xét':s.beam,'Lần dựng / sửa':s.restarts,'Lượt SA đi lùi':s.uphill,'Mảnh đã nén':s.compacted}
+    if(s.v4)Object.assign(stages,{'Lượt V4':s.v4.trials,'Cụm hỗn hợp':s.v4.mixed,'Cụm ba':s.v4.triples,'Bản lặp thêm':s.v4.repeats,'Mảnh dồn trái':s.v4.shifted})
     $('stages').replaceChildren(...Object.entries(stages).map(([key,n])=>{
       const box=document.createElement('div'),num=document.createElement('strong')
       num.textContent=fmt(n);box.append(key,num);return box
@@ -58,8 +60,21 @@ function updateStats(s){
   }))
   $('policy').textContent=(s.rounds?'UCB1 ưu tiên cách tháo giúp giảm diện tích còn thiếu, đồng thời thử cách ít dùng.':'Solver thử lấp hốc trước khi tháo một cụm mảnh.')+' Đã dùng lại '+fmt(s.hits)+ ' lần tính hình học đã lưu. Thống kê gồm cả nhánh bị loại.'
 }
-function start(){
+function setCompareLabel(){
+  $('compare').textContent='So sánh V4 và HFPR · 2 × '+$('budget').value+' s'
+  $('compare').disabled=compareActive
+}
+$('budget').onchange=setCompareLabel
+$('compare').onclick=()=>start([])
+function start(comparison=null){
   clearView()
+  $('comparison').hidden=!comparison
+  if(comparison){
+    compareActive=true
+    setCompareLabel()
+    $('mode').value=comparison.length?'hfpr':'v4'
+    $('comparison').textContent=comparison.length?comparison[0].label+'\nĐang chạy HFPR…':'Đang chạy V4 trước, sau đó đến HFPR trên cùng bộ test.'
+  }
   $('learning').hidden=true
   try{
     types=FabricSolver.prepare(input)
@@ -73,16 +88,27 @@ function start(){
     $('mode').disabled=$('budget').disabled=true
     status('Đang dựng bố cục theo hàng…')
     worker=new Worker(url)
-    worker.onerror=e=>{status(e.message||'Không chạy được solver',true);stop()}
+    worker.onerror=e=>{$('comparison').hidden=true;status(e.message||'Không chạy được solver',true);stop()}
     worker.onmessage=({data:p})=>{
-      if(p.error){status(p.error,true);stop();return}
+      if(p.error){$('comparison').hidden=true;status(p.error,true);stop();return}
       updateStats(p.stats)
       $('timer').textContent=fmt(p.elapsed,2)+' s · '+fmt(p.attempt)+' lần thử'
       $('progress').value=Math.min(1,p.elapsed/seconds)
       if(p.phase==='done'){
         $('progress').value=1
         status('Đã lưu '+p.n+' bộ tốt nhất. '+(p.n===p.upper?'Đã đạt cận diện tích.':'Chưa tìm được cách xếp '+(p.n+1)+' bộ trong thời gian đã chọn.'))
-        stop();return
+        stop()
+        if(comparison){
+          const name=comparison.length?'HFPR':'V4'
+          const foundAt=timeline.length?timeline.at(-1).elapsed:p.elapsed
+          const label=name+'   ·   '+p.n+' bộ   ·   '+fmt(100*p.utilization,2)+'%   ·   đạt mốc sau '+fmt(foundAt,3)+' s   ·   '+(methods[p.method]||p.method)
+          comparison.push({n:p.n,label})
+          if(comparison.length===1)return start(comparison)
+          const diff=p.n-comparison[0].n
+          $('comparison').textContent=comparison.map(x=>x.label).join('\n')+'\n'+(diff?'HFPR '+(diff>0?'hơn ':'ít hơn ')+Math.abs(diff)+' bộ so với V4.':'HFPR và V4 bằng số bộ.')+' Ngân sách '+seconds+' giây mỗi lượt. Bên dưới là bố cục HFPR.'
+          if(timeline.length)show(timeline.length-1)
+        }
+        return
       }
       if(p.placements){
         timeline.push(p)
@@ -113,12 +139,12 @@ function show(i,live=false){
   $('valid').hidden=!p.validated
   $('steps').disabled=!p.placements.length||p.method==='imported'
   $('count').textContent=p.n
-  $('delta').textContent=gain?'+'+gain+' bộ so với mốc đầu':(p.method==='hfpr_anchor'?'Pha 1 · Neo 1 bộ đầu (Anytime)':'Mốc khởi đầu')
+  $('delta').textContent=gain?'+'+gain+' bộ so với mốc đầu':(p.method==='hfpr_block'?'Chiến lược 0 · Block Strategy':p.method==='hfpr_anchor'?'Pha 1 · Neo bộ đầu (Anytime)':'Mốc khởi đầu')
   $('util').textContent=fmt(p.utilization*100,2)+'%'
   $('waste').textContent='Thừa '+fmt((1-p.utilization)*input.L*input.W/1e6,3)+' m²'
   $('upper').textContent=p.upper+' bộ'
   $('pieces').textContent=fmt(p.placements.length)
-  $('method').textContent=i?methods[p.method]+' · Từ '+(p.n-1)+' lên '+p.n+' bộ':'Bước đầu · Xếp theo hàng'
+  $('method').textContent=i?methods[p.method]+' · Từ '+timeline[i-1].n+' lên '+p.n+' bộ':(p.method.startsWith('hfpr')?methods[p.method]+' · '+p.n+' bộ':'Bước đầu · Xếp theo hàng')
   $('desc').textContent=i?'Mục tiêu là xếp đủ '+p.n*qty+' mảnh. Solver dựng lại theo đường viền, thử bốn hướng xoay và lưu khi đủ bộ. Mốc này tiết kiệm '+fmt((p.utilization-timeline[0].utilization)*input.L*input.W/1e6,3)+' m² so với xếp hàng.':'Mỗi mảnh nằm trong một hộp chữ nhật. Solver ghép các hộp theo hàng với khe 1,001 mm. Các phần lõm nằm trong hộp vẫn còn trống.'
   if(p.method==='holes'||p.method==='alns'){
     const count=p.trace.filter(a=>a.hole).length
@@ -126,21 +152,24 @@ function show(i,live=false){
   }
   const counts=new Map()
   for(const tr of p.trace)if(tr.pair)counts.set(tr.pair,(counts.get(tr.pair)||0)+1)
-  p.groups=new Set([...counts.keys()].filter(k=>counts.get(k)===2))
+  p.groups=new Set([...counts.keys()].filter(k=>counts.get(k)>=2))
   $('pairs').hidden=p.groups.size===0
+  if(p.method==='hfpr_block'){
+    $('desc').textContent='Chiến lược 0 (Block Strategy): đóng khối lặp tuần hoàn 1–2 bộ lồng nhau (hoặc lưới tổ ong lục giác 90.69% nếu có hình tròn) rồi lấp biên tự động trong < 0.3s.'
+  }
   if(p.method==='hfpr_anchor'){
     $('desc').textContent='Pha 1 HFPR: Đã gieo khung mảnh lớn nhất và neo thành công bộ hoàn chỉnh đầu tiên để đảm bảo có nghiệm hợp lệ sớm (Anytime).'
   }
   if(['hfpr','hfpr_diag','hfpr_expand'].includes(p.method)){
     const hCount=p.trace.filter(a=>a.hole).length
     $('desc').textContent=(p.method==='hfpr_expand'
-      ?'Pha 4 HFPR (Global Rearrange + ALNS mở rộng): đã chèn thành công thêm bộ hoàn chỉnh mới vào trạng thái sống. '
+      ?'HFPR Nén vector liên tục đa hướng + ALNS mở rộng: đã xóa độ rơ lưới 2 mm và chèn thành công thêm bộ hoàn chỉnh mới. '
       :p.method==='hfpr_diag'
-      ?'HFPR xếp chéo (±3°, ±6°, ±9°) kết hợp thu hồi biên phải và tái sắp xếp. '
+      ?'HFPR Beam-Skyline xoay chéo 4 góc phần tư (±3°, ±6°, ±9°) + tách dải dài (Strip Deferral) + nén liên tục trước khi lấp khe. '
       :'HFPR (Gieo P1 → Cân bằng từng tầng → Thu hồi biên phải → Rearrange & thăm dò n+1). ')
       +'Giữ '+p.groups.size+' cặp lồng nhau và '+hCount+' mảnh chèn vào khe trống.'
   }
-  if(['diagonal','v3'].includes(p.method)){
+  if(['v4','diagonal','v3'].includes(p.method)){
     $('desc').textContent='Sau khi xét các nhánh, solver giữ '+p.groups.size+' cặp nguyên vẹn và '+p.trace.filter(a=>a.hole).length+' mảnh chèn riêng. Các cặp có thể được tách khi sửa vùng.'
   }
   if(p.method==='diagonal'){
@@ -155,6 +184,18 @@ function show(i,live=false){
     })
     $('desc').textContent=tilted+' mảnh xoay chéo · '+p.groups.size+' cặp, trong đó '+mixed+' cặp khác loại. Các dải dài và mảnh nhỏ được chèn sau khi dựng cụm chính.'
   }
+  $('pairs').textContent=p.method==='v4'?'Xem cụm rập':'Xem cặp rập'
+  if(p.method==='v4'){
+    const members=new Map()
+    p.trace.forEach((tr,j)=>{
+      if(!p.groups.has(tr.pair))return
+      if(!members.has(tr.pair))members.set(tr.pair,new Set())
+      members.get(tr.pair).add(p.placements[j].piece_id)
+    })
+    const mixed=[...members.values()].filter(g=>g.size>1).length
+    const triples=[...counts.values()].filter(n=>n===3).length
+    $('desc').textContent=p.groups.size+' cụm gồm '+triples+' cụm ba mảnh. Có '+mixed+' cụm khác loại và '+p.trace.filter(a=>a.hole).length+' mảnh chèn riêng. Chọn Xem cụm rập để nối tâm các thành viên.'
+  }
   if(p.method==='imported'){
     $('delta').textContent='Từ tệp kết quả'
     $('method').textContent='Kiểm tra tọa độ đầu ra'
@@ -163,7 +204,7 @@ function show(i,live=false){
     $('first').className=''
   }
   $('seek').max=p.placements.length
-  $('seek').value=p.method==='diagonal'?(p.trace.findIndex(t=>Math.abs(t.angle%90)>1e-6)+1||1):['diagonal','v3'].includes(p.method)&&p.groups.size?2:p.trace.findIndex(a=>a.hole)+1||Math.min(12,p.placements.length)
+  $('seek').value=p.method==='diagonal'?(p.trace.findIndex(t=>Math.abs(t.angle%90)>1e-6)+1||1):['v4','diagonal','v3'].includes(p.method)&&p.groups.size?2:p.trace.findIndex(a=>a.hole)+1||Math.min(12,p.placements.length)
   if(!p.placements.length)playback=false
   historyButtons();render()
 }
@@ -172,7 +213,7 @@ function render(preview=null){
   $('steps').textContent=playback?'Đóng từng bước':'▷ Xem từng bước'
   $('playback').hidden=!playback
   $('pairnote').hidden=!pairMode
-  $('pairnote').textContent=p.groups.size+' cặp được giữ. Hai mảnh cùng cặp có chung màu và đường nối tâm hộp. Các mảnh rời được làm mờ.'
+  $('pairnote').textContent=p.groups.size+' cụm được giữ. Các mảnh cùng cụm có chung màu và đường nối tâm hộp. Các mảnh rời được làm mờ.'
   $('pairs').className=pairMode?'active':''
   const centers=new Map()
   const group=document.createElementNS(svg.namespaceURI,'g')
@@ -209,7 +250,7 @@ function render(preview=null){
       el.setAttribute('fill',palette[tr.pair%palette.length])
       const v=views(t)[tr.slot],center=[tr.x+v.w/2,tr.row*2+v.h/2]
       const other=centers.get(tr.pair)
-      title.textContent+=' · Cặp '+tr.pair
+      title.textContent+=' · Cụm '+tr.pair
       if(other){
         node('line',{x1:center[0],y1:center[1],x2:other[0],y2:other[1],stroke:'#153034','stroke-width':5})
         for(const [cx,cy] of [center,other])node('circle',{cx,cy,r:8,fill:'#fff',stroke:'#153034','stroke-width':3})
@@ -248,10 +289,14 @@ function render(preview=null){
     chip.className=slot===tr.slot?'ok':'muted'
     $('angles').append(chip)
   }
-  if(['diagonal','v3'].includes(p.method)&&tr&&!tr.hole)$('why').textContent=id+' · '+fmt(tr.angle,2)+'° · '+(p.groups.has(tr.pair)?'Cặp '+tr.pair:'Mảnh đơn')+'. Nhánh được giữ sau khi xét độ khít, mép phải và các khe trống.'
+  if(['v4','diagonal','v3'].includes(p.method)&&tr&&!tr.hole)$('why').textContent=id+' · '+fmt(tr.angle,2)+'° · '+(p.groups.has(tr.pair)?'Cặp '+tr.pair:'Mảnh đơn')+'. Nhánh được giữ sau khi xét độ khít, mép phải và các khe trống.'
+  if(p.method==='v4'&&!tr?.hole){
+    $('why').textContent=id+' · '+fmt(tr.angle,2)+'° · '+(tr.pair?'Cụm '+tr.pair:'Mảnh đơn')+'. Màu cam cho biết vị trí sau khi dồn trái.'
+  }
   if(tr?.hole)$('why').textContent='Mảnh cam '+id+' được chèn tại góc '+fmt(tr.angle,2)+'°. Đường xanh biểu diễn mép ngoài trước bước này.'
   if(tr&&tr.choices.length>1)$('why').textContent+=preview!==null&&preview!==tr.slot?' Viền tím cho thấy phương án '+fmt(views(types.find(t=>t.id===id))[preview].angle*180/Math.PI,2)+'° để so sánh.':' Chọn góc khác để xem vị trí thay thế.'
-  $('formula').textContent=['diagonal','v3'].includes(p.method)&&!tr.hole?'Beam Search giữ nhiều cách xếp cho các mảnh lớn. Mảnh cam thuộc bố cục cuối của nhánh được chọn.':tr?.hole?'Ở mỗi góc, solver tìm khoảng trống bên trái bằng các lát miền cấm. Điểm là tọa độ mép phải tính bằng mm. Điểm càng thấp càng tốt.':tr?'Điểm mỗi góc lấy từ vị trí tốt nhất đã thử. Solver cộng tọa độ mép phải với độ lệch so với mép trung bình nhân trọng số. Điểm thấp được ưu tiên.':'Mỗi hộp thử hướng 0° và 90°. Phần lõm trong hộp chưa được dùng để đặt mảnh khác.'
+  $('formula').textContent=['v4','diagonal','v3'].includes(p.method)&&!tr.hole?'Beam Search giữ nhiều cách xếp cho các mảnh lớn. Mảnh cam thuộc bố cục cuối của nhánh được chọn.':tr?.hole?'Ở mỗi góc, solver tìm khoảng trống bên trái bằng các lát miền cấm. Điểm là tọa độ mép phải tính bằng mm. Điểm càng thấp càng tốt.':tr?'Điểm mỗi góc lấy từ vị trí tốt nhất đã thử. Solver cộng tọa độ mép phải với độ lệch so với mép trung bình nhân trọng số. Điểm thấp được ưu tiên.':'Mỗi hộp thử hướng 0° và 90°. Phần lõm trong hộp chưa được dùng để đặt mảnh khác.'
+  if(p.method==='v4'&&!tr?.hole)$('formula').textContent='V4 tính bước lặp ngang từ độ rộng lớn nhất trên các lát của cụm. Phát lại theo thứ tự xuất của nghiệm cuối.'
 }
 $('first').onclick=()=>show(0)
 $('last').onclick=()=>show(timeline.length-1,true)
@@ -277,7 +322,7 @@ $('zoom').onclick=()=>{
 }
 $('guide').onclick=()=>$('info').showModal()
 $('close').onclick=()=>$('info').close()
-$('run').onclick=()=>{if(worker){stop();status('Đã dừng tìm kiếm. Các mốc đã kiểm tra được giữ lại.')}else start()}
+$('run').onclick=()=>{if(worker){if(compareActive)$('comparison').hidden=true;stop();status('Đã dừng tìm kiếm. Các mốc đã kiểm tra được giữ lại.')}else start()}
 $('download').onclick=()=>{
   const a=document.createElement('a')
   a.href=URL.createObjectURL(new Blob([JSON.stringify({placements:current().placements})],{type:'application/json'}))
@@ -322,6 +367,7 @@ $('solution').onchange=async()=>{
     if(!verify(input,p,n))throw Error()
     const area=types.reduce((sum,t)=>sum+t.area*t.quantity,0)
     clearView()
+    $('comparison').hidden=true
     $('learning').hidden=true
     $('qty').textContent=qty+' mảnh/bộ · '+types.length+' loại'
     timeline.push({method:'imported',n,placements:p,validated:true,elapsed:0,

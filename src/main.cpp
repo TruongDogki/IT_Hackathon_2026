@@ -88,10 +88,13 @@ int main(int argc, char** argv) {
               << ",\"wa\":" << std::setprecision(4) << wa
               << ",\"utilization\":" << std::setprecision(6) << util
               << ",\"elapsed\":" << std::setprecision(3) << elapsed
-              << ",\"stats\":{\"seeded_n\":" << solver.stats.phase1SeededN
+              << ",\"stats\":{\"block_n\":" << solver.stats.blockStrategyN
+              << ",\"seeded_n\":" << solver.stats.phase1SeededN
               << ",\"evictions\":" << solver.stats.evictions
               << ",\"rearrange\":" << solver.stats.rearrangePasses
               << ",\"compactions\":" << solver.stats.compactionMoves
+              << ",\"cont_shifts\":" << solver.stats.continuousShifts
+              << ",\"cont_gain_mm\":" << std::setprecision(1) << solver.stats.continuousGainMm
               << ",\"upward_probes\":" << solver.stats.upwardProbes
               << ",\"upward_gains\":" << solver.stats.upwardGains
               << ",\"pairs\":" << solver.stats.pairPlacements
