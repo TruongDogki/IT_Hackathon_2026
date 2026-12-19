@@ -34,6 +34,7 @@ struct Motif {
 
 class V4Solver {
 public:
+    bool adaptiveNesting = false;
     V4Solver(Problem& prob, V3Solver& v3, Stats& stats, const Clock& clock)
         : prob_(prob), v3_(v3), stats_(stats), clock_(clock) {
         stats_.v4 = V4Stats{};
@@ -194,6 +195,7 @@ public:
 
     std::optional<V3State> frame(int k, int iteration, int rank = 0) {
         uint64_t sig = (static_cast<uint64_t>(k) << 16) |
+                       (static_cast<uint64_t>(adaptiveNesting && iteration > 0) << 63) |
                        (static_cast<uint64_t>(iteration % 12) << 4) |
                        static_cast<uint64_t>(rank);
         if (tried_.count(sig)) return std::nullopt;
@@ -211,6 +213,16 @@ public:
         for (int tidx : ordered_) {
             if (v3_.isMajor(tidx) && prob_.types[tidx].area >= topArea * 0.12) {
                 heavy.push_back(tidx);
+            }
+        }
+        if (adaptiveNesting && iteration > 0) {
+            for (int ti : ordered_) {
+                const auto& t = prob_.types[ti];
+                if (t.isCircle || t.area * t.quantity < 0.02 * prob_.setArea ||
+                    std::find(heavy.begin(), heavy.end(), ti) != heavy.end()) continue;
+                for (const auto& m : unit(ti)) {
+                    if (m.step < 0.65 * m.w) { heavy.push_back(ti); break; }
+                }
             }
         }
         if (rank == 1) {
@@ -277,6 +289,8 @@ public:
                 for (const Motif* m : pool) {
                     if (clock_.expired()) return std::nullopt;
                     int maxRep = cap;
+                    if (adaptiveNesting && iteration > 0 && m->step < 0.65 * m->w)
+                        maxRep = std::max(cap, int(400.0 / std::max(1.0, m->step)));
                     for (const auto& nv : m->need) {
                         maxRep = std::min(maxRep, count[nv.first] / nv.second);
                     }

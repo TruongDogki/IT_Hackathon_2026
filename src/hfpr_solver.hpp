@@ -42,6 +42,7 @@ struct LiveItem {
 struct HFPRStats {
     int phase1SeededN = 0;
     int blockStrategyN = 0;
+    int importedN = 0;
     int evictions = 0;
     int rearrangePasses = 0;
     int compactionMoves = 0;
@@ -115,7 +116,8 @@ public:
     std::vector<PlacementOut> solve(double timeBudgetSec, int& outBestN, uint32_t seed = 42,
                                     const GainCallback& onGain = nullptr,
                                     const ProgressCallback& onProgress = nullptr,
-                                    std::atomic<bool>* cancelFlag = nullptr) {
+                                    std::atomic<bool>* cancelFlag = nullptr,
+                                    const std::vector<PlacementOut>* warm = nullptr, int warmN = 0) {
         using Clock = std::chrono::steady_clock;
         auto startTime = Clock::now();
         double safeBudget = std::max(0.1, std::min(3600.0, timeBudgetSec));
@@ -173,6 +175,42 @@ public:
             }
             return true;
         };
+
+        // Rebuild the spatial index from world coordinates, never from V4 row indices.
+        if (warm && warmN > 0 && warm->size() == size_t(warmN * prob.totalQty)) {
+            HFPRState imported(prob.L, prob.W, (int)prob.pieces.size());
+            for (const auto& p : *warm) {
+                if (expired()) break;
+                auto& views = allVars.at(p.typeIdx);
+                int vi = 0;
+                while (vi < (int)views.size() &&
+                       std::abs(std::remainder(views[vi].angle - p.angle, 2 * PI)) > 1e-10) ++vi;
+                if (vi == (int)views.size())
+                    views.push_back(buildSlabVariant(prob.pieces[p.typeIdx], p.angle, vi));
+                addContinuousItem(imported, p.typeIdx, vi, p.tx + views[vi].minX, p.ty + views[vi].minY);
+            }
+            if (imported.items.size() == warm->size() && tryCommit(imported, warmN, "V5-Import")) {
+                stats.importedN = warmN;
+                // First probe the imported layout before independent restarts replace it.
+                auto until = std::min(deadline, Clock::now() + std::chrono::milliseconds(
+                    std::min(650, int(safeBudget * 150))));
+                if (!expired() && outBestN < prob.upperBound) {
+                    HFPRState work = imported;
+                    auto gain = exactContinuousCompact(work, until, true);
+                    if (verifySolution(prob, exportPlacements(work, warmN), warmN)) {
+                        stats.continuousGainMm += std::max(0.0, gain);
+                        bestLiveState = work;
+                    } else work = imported;
+                    auto order = buildHierarchy(0, true, false, rng);
+                    std::vector<int> missing;
+                    for (int t : order) missing.insert(missing.end(), prob.pieces[t].quantity, t);
+                    double energy = 1e18;
+                    if (Clock::now() < until && !expired() &&
+                        tryGlobalUpwardExpand(work, missing, order, until, rng, energy))
+                        tryCommit(work, warmN + 1, "V5-Expand");
+                }
+            }
+        }
 
         // ---- STRATEGY 0: Block Strategy ----
         // Sub-mode A: Interlocking 1/2-set Macro-Tile Tiling + Border Fill

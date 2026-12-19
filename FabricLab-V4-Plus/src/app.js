@@ -30,6 +30,19 @@ async function prepareInput(data,checkBounds=true){
   if(useCppServer){
     try{
       const prep=await apiPost('/api/prepare',{input:data,checkBounds})
+      if(prep.supportsV5&&!$('mode').querySelector('[value="v5"]')){
+        $('mode').prepend(new Option('V5 · V4+ và HFPR','v5'))
+        document.title='Fabric Lab V5 · Xếp rập'
+        document.querySelector('header span').textContent='IT Hackathon 2026 · V5'
+        const title=$('info').querySelector('h1')
+        title.textContent='V5 · Kết hợp V4+ và HFPR'
+        const intro=document.createElement('p')
+        intro.textContent='V4+ dựng các cụm và thử xếp lồng mảnh cong. HFPR tiếp nhận bố cục tốt nhất, dồn các mảnh theo hai trục rồi thử thêm một bộ. Nếu không cải thiện, V5 giữ nguyên kết quả trước đó. Chọn So sánh để xem từng bố cục trên cùng bộ test.'
+        title.after(intro)
+        if(!compareActive)$('mode').value='v5'
+        setCompareLabel()
+      }
+      if(!prep.supportsV5&&$('mode').value==='v5')throw Error('Máy chủ hiện tại chưa hỗ trợ V5. Hãy chạy fabric_v5.exe --serve.')
       return {types:prep.types,totalQty:prep.totalQty}
     }catch(e){
       if(hasOfflineWorker&&(e.noBackend||e instanceof TypeError)){
@@ -73,6 +86,7 @@ function updateStats(s){
   $('pipeline').hidden=s.beam===undefined
   if(s.hfpr){
     const stages={'Block Strategy':s.blockN||0,'Gieo khung P1':s.seeded||0,'Thu hồi biên':s.evictions||0,'Lần Rearrange':s.rearrange||0,'Tăng bộ ngược':s.upwardGains||0,'Nén liên tục (mm)':Math.round(s.contGainMm||0)}
+    if($('mode').value==='v5')stages['Bộ nhận từ V4+']=s.importedN||0
     $('stages').replaceChildren(...Object.entries(stages).map(([key,n])=>{
       const box=document.createElement('div'),num=document.createElement('strong')
       num.textContent=fmt(n);box.append(key,num);return box
@@ -97,10 +111,22 @@ function updateStats(s){
     el.textContent=a.name+' · '+a.count+' lần'+(a.count?' · thưởng TB '+fmt(100*a.reward/a.count,1)+'%':'')
     return el
   }))
+  if($('mode').value==='v5'){
+    $('policy').textContent=s.hfpr
+      ?'Giai đoạn 2 · HFPR thử dồn hình, đặt thêm một bộ và tìm các bố cục khác. V5 giữ mốc tốt nhất đã kiểm tra.'
+      :'Giai đoạn 1 · V4+ ghép cụm, thử xếp lồng các mảnh cong và cân bằng số lượng từng loại.'
+    return
+  }
   $('policy').textContent=s.hfpr?'HFPR chạy Block Strategy, Beam xoay chéo 4 góc phần tư, thu hồi đồng bộ ở biên phải và nén liên tục 2 trục (C++20 / JS).':s.plus?'V4+ luân phiên cách sửa vùng theo thứ tự cố định. Bộ đếm gồm cả các lần thử bị loại.':(s.rounds?'UCB1 ưu tiên cách tháo giúp giảm diện tích còn thiếu, đồng thời thử cách ít dùng.':'Solver thử lấp hốc trước khi tháo một cụm mảnh.')+' Đã dùng lại '+fmt(s.hits||0)+ ' lần tính hình học đã lưu. Thống kê gồm cả nhánh bị loại.'
 }
+methods.v5_expand='V5 · Dồn hình và thêm bộ'
+function comparisonModes(){
+  return useCppServer&&$('mode').querySelector('[value="v5"]')?['v4plus','hfpr','v5']:['v4plus','hfpr']
+}
+const solverNames={v4plus:'V4+',hfpr:'HFPR',v5:'V5'}
 function setCompareLabel(){
-  $('compare').textContent='So sánh V4+ và HFPR · 2 × '+$('budget').value+' s'
+  const modes=comparisonModes()
+  $('compare').textContent='So sánh '+modes.map(m=>solverNames[m]).join(', ')+' · '+modes.length+' × '+$('budget').value+' s'
   $('compare').disabled=compareActive
 }
 $('budget').onchange=setCompareLabel
@@ -112,8 +138,8 @@ async function start(comparison=null){
   if(comparison){
     compareActive=true
     setCompareLabel()
-    $('mode').value=comparison.length?'hfpr':'v4plus'
-    $('comparison').textContent=comparison.length?comparison[0].label+'\nĐang chạy HFPR…':'Đang chạy V4+ trước, sau đó đến HFPR trên cùng bộ test.'
+    $('mode').value=comparisonModes()[comparison.length]
+    $('comparison').textContent=[...comparison.map(c=>c.label),'Đang chạy '+solverNames[$('mode').value]+'…'].join('\n')
   }
   $('learning').hidden=true
   try{
@@ -146,14 +172,14 @@ async function start(comparison=null){
         const wasCompare=comparison
         stop()
         if(wasCompare){
-          const name=wasCompare.length?'HFPR':'V4+'
+          const name=solverNames[$('mode').value]
           const foundAt=timeline.length?timeline.at(-1).elapsed:p.elapsed
           const label=name+'   ·   '+p.n+' bộ   ·   '+fmt(100*p.utilization,2)+'%   ·   đạt mốc sau '+fmt(foundAt,3)+' s   ·   '+(methods[p.method]||p.method)
           wasCompare.push({n:p.n,label,name,history:timeline,done:p,mode:$('mode').value})
-          if(wasCompare.length===1)return start(wasCompare)
-          const diff=p.n-wasCompare[0].n
+          if(wasCompare.length<comparisonModes().length)return start(wasCompare)
+          const highest=Math.max(...wasCompare.map(x=>x.n))
           const panel=$('comparison')
-          panel.textContent=wasCompare.map(x=>x.label).join('\n')+'\n'+(diff?'HFPR '+(diff>0?'hơn ':'ít hơn ')+Math.abs(diff)+' bộ so với V4+.':'HFPR và V4+ bằng số bộ.')+' Ngân sách '+seconds+' giây mỗi lượt.\n'
+          panel.textContent=wasCompare.map(x=>x.label).join('\n')+'\n'+wasCompare.filter(x=>x.n===highest).map(x=>x.name).join(', ')+' đạt kết quả cao nhất với '+highest+' bộ. Ngân sách '+seconds+' giây mỗi lượt.\n'
           const buttons=wasCompare.map(item=>{
             const btn=document.createElement('button')
             btn.textContent='Xem bố cục '+item.name
@@ -170,7 +196,7 @@ async function start(comparison=null){
             panel.append(btn)
             return btn
           })
-          buttons[1].click()
+          buttons[wasCompare.map(x=>x.n).lastIndexOf(highest)].click()
         }
         return
       }
@@ -184,7 +210,7 @@ async function start(comparison=null){
 
     if(useCppServer){
       status('Đang chạy tối ưu (C++ engine)…')
-      const started=await apiPost('/api/solve',{input,seconds,mode:$('mode').value,seed:1})
+      const started=await apiPost('/api/solve',{input,seconds,mode:$('mode').value,seed:comparison||$('mode').value==='v5'?42:1})
       if(myRun!==runSeq){
         fetch('/api/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jobId:started.jobId})}).catch(()=>{})
         return
@@ -197,6 +223,7 @@ async function start(comparison=null){
       }
       activeStream.onmessage=({data})=>handleMessage(JSON.parse(data))
     }else{
+      if($('mode').value==='v5')throw Error('V5 cần máy chủ C++. Hãy chạy fabric_v5.exe --serve.')
       status('Đang dựng bố cục theo hàng (JS offline)…')
       worker=new Worker(workerUrl)
       worker.onerror=e=>{$('comparison').hidden=true;status(e.message||'Không chạy được solver',true);stop()}
@@ -239,6 +266,9 @@ function show(i,live=false){
   for(const tr of p.trace)if(tr.pair)counts.set(tr.pair,(counts.get(tr.pair)||0)+1)
   p.groups=new Set([...counts.keys()].filter(k=>counts.get(k)>=2))
   $('pairs').hidden=p.groups.size===0
+  if(p.method==='v5_expand'){
+    $('desc').textContent='HFPR nhận khung V4+, thử dồn các mảnh theo hai trục và xếp thêm một bộ hoàn chỉnh.'
+  }
   if(p.method==='hfpr_block'){
     $('desc').textContent='Chiến lược 0 (Block Strategy): đóng khối lặp tuần hoàn 1–2 bộ, lưới tổ ong lục giác 90.69% (nếu có hình tròn) hoặc lát làn cụm lặp AA/AB/BA/ABA/BAB kèm nén ràng buộc trái.'
   }

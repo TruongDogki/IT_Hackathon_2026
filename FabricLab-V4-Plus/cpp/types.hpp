@@ -153,6 +153,7 @@ struct PlusStats {
 struct HFPRStatsData {
     bool enabled = false;
     int blockN = 0;
+    int importedN = 0;
     int seeded = 0;
     int evictions = 0;
     int rearrange = 0;
@@ -318,6 +319,7 @@ inline Json statsToJson(const Stats& s) {
         o["hfpr"] = true;
         o["beam"] = 0;
         o["blockN"] = s.hfpr.blockN;
+        o["importedN"] = s.hfpr.importedN;
         o["seeded"] = s.hfpr.seeded;
         o["evictions"] = s.hfpr.evictions;
         o["rearrange"] = s.hfpr.rearrange;

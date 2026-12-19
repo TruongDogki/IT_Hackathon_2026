@@ -14,7 +14,7 @@
 namespace flab {
 
 inline bool isValidMode(const std::string& mode) {
-    return mode == "hfpr" || mode == "v4plus" || mode == "v4" || mode == "v3plus" ||
+    return mode == "v5" || mode == "hfpr" || mode == "v4plus" || mode == "v4" || mode == "v3plus" ||
            mode == "v3" || mode == "hybrid" || mode == "contour";
 }
 
@@ -23,7 +23,8 @@ inline Snapshot solveHFPRProblem(
     double seconds,
     uint32_t initialSeed,
     const std::function<void(const Snapshot&)>& emit,
-    std::atomic<bool>* cancelFlag
+    std::atomic<bool>* cancelFlag,
+    const std::vector<hfpr::PlacementOut>* warm = nullptr, int warmN = 0
 ) {
     Clock clock;
     clock.start = std::chrono::steady_clock::now();
@@ -96,6 +97,8 @@ inline Snapshot solveHFPRProblem(
     };
 
     auto mapTag = [](const std::string& tag) -> std::string {
+        if (tag == "V5-Expand") return "v5_expand";
+        if (tag == "V5-Import") return "v5_import";
         if (tag.rfind("HFPR-BlockStrategy", 0) == 0) return "hfpr_block";
         if (tag.find("BeamDiag") != std::string::npos) return "hfpr_diag";
         if (tag.find("Expand") != std::string::npos || tag.find("Compact") != std::string::npos) return "hfpr_expand";
@@ -106,6 +109,7 @@ inline Snapshot solveHFPRProblem(
         Stats st;
         st.hfpr.enabled = true;
         st.hfpr.blockN = hs.blockStrategyN;
+        st.hfpr.importedN = hs.importedN;
         st.hfpr.seeded = hs.phase1SeededN;
         st.hfpr.evictions = hs.evictions;
         st.hfpr.rearrange = hs.rearrangePasses;
@@ -145,6 +149,10 @@ inline Snapshot solveHFPRProblem(
     };
 
     hfpr::HFPRSolver solver(hp, false);
+    if (warm) {
+        safeSec -= clock.elapsedSec();
+        if (safeSec < 0.1 || clock.expired()) return makeSnap("done", clock.elapsedSec());
+    }
     int outN = 0;
     uint32_t hfprSeed = (initialSeed == 1) ? 42u : initialSeed;
     auto finalPls = solver.solve(
@@ -167,7 +175,7 @@ inline Snapshot solveHFPRProblem(
             attempt = std::max(attempt, progAttempt + hs.alnsRounds);
             if (emit) emit(makeSnap("search", el));
         },
-        cancelFlag
+        cancelFlag, warm, warmN
     );
 
     lastStats = fillStats(solver.stats);
@@ -196,6 +204,11 @@ inline Snapshot solveProblem(
     if (!isValidMode(mode)) {
         throw std::runtime_error("Chế độ không hợp lệ: " + mode);
     }
+    const bool v5 = mode == "v5";
+    Clock total;
+    total.start = std::chrono::steady_clock::now();
+    total.cancelFlag = cancelFlag;
+    total.budgetMs = std::clamp(seconds, 0.1, 110.0) * 1000;
     Problem prob = prepareProblem(inputJson, true);
     if (mode == "hfpr") {
         return solveHFPRProblem(prob, seconds, initialSeed, emit, cancelFlag);
@@ -203,13 +216,19 @@ inline Snapshot solveProblem(
     Clock clock;
     clock.start = std::chrono::steady_clock::now();
     clock.budgetMs = std::min(110.0, seconds) * 1000.0;
+    if (v5) {
+        // Front-load construction on short runs. Reserve the rest for exact repair.
+        clock.start = total.start;
+        clock.budgetMs = total.budgetMs < 850 ? total.budgetMs :
+            std::min(total.budgetMs * 0.72, 1300.0 + total.budgetMs * 0.29);
+    }
     clock.cancelFlag = cancelFlag;
 
     const int limit = prob.limit;
     const int upper = prob.upper;
     const int qty = prob.totalQty;
     const double A = prob.setArea;
-    const bool enhanced = (mode == "v4plus");
+    const bool enhanced = v5 || (mode == "v4plus");
     const bool plus = enhanced || (mode == "v3plus") || (mode == "v4");
 
     Stats stats;
@@ -229,6 +248,7 @@ inline Snapshot solveProblem(
     }
     if (enhanced || mode == "v4") {
         v4 = std::make_unique<V4Solver>(prob, *v3, stats, clock);
+        v4->adaptiveNesting = v5;
     }
     if (enhanced) {
         fusion = std::make_unique<PlusSolver>(prob, *v3, *v4, stats, clock);
@@ -289,6 +309,13 @@ inline Snapshot solveProblem(
         std::optional<PlusResult> plusRes;
         if (tier) {
             plusRes = fusion->build(n, limit, tierOrder);
+            // Long runs can block a wide piece. Keep a bounded-run alternative.
+            if (v5 && tiers == 1 && !clock.expired() && (!plusRes || plusRes->n < limit * 0.80)) {
+                v4->adaptiveNesting = false;
+                auto bounded = fusion->build(plusRes ? plusRes->n : n, limit, tierOrder);
+                if (bounded && (!plusRes || bounded->n > plusRes->n)) plusRes = std::move(bounded);
+                v4->adaptiveNesting = true;
+            }
             tiers++;
         } else if (doRepair) {
             plusRes = fusion->expand(n, hasIncumbent ? &incumbent : nullptr);
@@ -383,7 +410,43 @@ inline Snapshot solveProblem(
         }
     }
 
-    return makeSnapshot("done");
+    Snapshot result = makeSnapshot("done");
+    if (!v5 || n >= limit || total.expired() || total.budgetMs - total.nowMs() < 200)
+        return result;
+
+    std::vector<hfpr::PlacementOut> warm;
+    for (const auto& a : (hasIncumbent ? incumbent : base)) {
+        const auto& t = prob.types[a.typeIdx];
+        const auto& v = t.views[a.varIdx];
+        warm.push_back({a.copy / t.quantity + 1, a.typeIdx, t.isCircle ? 0.0 : v.angle,
+                        a.x - v.minx, a.y - v.miny});
+    }
+    auto relay = [&](const Snapshot& sn) {
+        if (sn.phase == "search") {
+            if (emit) {
+                Snapshot progress = sn;
+                progress.elapsed = total.elapsedSec();
+                progress.attempt += attempt;
+                progress.n = result.n;
+                progress.method = result.method;
+                emit(progress);
+            }
+        } else if (sn.n > result.n) {
+            result = sn;
+            result.phase = "gain";
+            result.elapsed = total.elapsedSec();
+            result.attempt += attempt;
+            if (emit) emit(result);
+        }
+    };
+    auto end = solveHFPRProblem(prob, (total.budgetMs - total.nowMs()) / 1000,
+                                initialSeed, relay, cancelFlag, &warm, n);
+    relay(end);
+    result.phase = "done";
+    result.elapsed = total.elapsedSec();
+    result.attempt = attempt + end.attempt;
+    result.stats.hfpr = end.stats.hfpr;
+    return result;
 }
 
 } // namespace flab

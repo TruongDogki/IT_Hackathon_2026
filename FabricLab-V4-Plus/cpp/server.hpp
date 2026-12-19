@@ -249,6 +249,7 @@ private:
         res["W"] = prob.W;
         res["upper"] = prob.upper;
         res["totalQty"] = prob.totalQty;
+        res["supportsV5"] = true;
         Json typesArr = Json::array();
         for (auto& t : prob.types) {
             Json to = Json::object();
