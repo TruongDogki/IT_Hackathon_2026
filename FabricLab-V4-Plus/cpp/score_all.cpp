@@ -6,7 +6,7 @@ static void printUsage() {
     std::cerr << "Usage:\n"
               << "  score_all.exe <samplesDir> [outDir=scores_out] [options]\n"
               << "Options:\n"
-              << "  --mode M       Solver mode (default: v4plus; valid: hfpr,v4plus,v4,v3plus,v3,hybrid,contour)\n"
+              << "  --mode M       Solver mode (default: v4plus; valid: v5,hfpr,v4plus,v4,v3plus,v3,hybrid,contour)\n"
               << "  --seconds N    Time budget in seconds per sample (default: 5, max: 110)\n"
               << "  --seed S       PRNG seed (default: 1)\n"
               << "  --offset N     Start from sample index N (default: 0)\n"
