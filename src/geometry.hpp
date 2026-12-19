@@ -341,6 +341,296 @@ inline bool exactShapesConflict(const ExactShape& A, const ExactShape& B, double
     return false;
 }
 
+// Zero-allocation exact conflict test: returns true iff dist(A + (dx, dy), B) < gap
+inline bool exactShapesConflictOffset(const ExactShape& A, double dx, double dy, const ExactShape& B, double gap) {
+    double aMinX = A.minX + dx, aMaxX = A.maxX + dx;
+    double aMinY = A.minY + dy, aMaxY = A.maxY + dy;
+    if (aMaxX + gap <= B.minX || B.maxX + gap <= aMinX ||
+        aMaxY + gap <= B.minY || B.maxY + gap <= aMinY) {
+        return false;
+    }
+    if (A.isCircle && B.isCircle) {
+        double g = gap + A.r + B.r;
+        double ddx = (A.cx + dx) - B.cx, ddy = (A.cy + dy) - B.cy;
+        return ddx * ddx + ddy * ddy < g * g;
+    }
+    if (A.isCircle) {
+        double acx = A.cx + dx, acy = A.cy + dy;
+        if (pointInPoly(acx, acy, B.poly)) return true;
+        double g = gap + A.r;
+        double g2 = g * g;
+        for (const auto& e : B.poly.edges) {
+            if (acx + g < e.minX || acx - g > e.maxX || acy + g < e.minY || acy - g > e.maxY) continue;
+            if (ptSegDist2(acx, acy, e.a.x, e.a.y, e.b.x, e.b.y) < g2) return true;
+        }
+        return false;
+    }
+    if (B.isCircle) {
+        double bcx = B.cx - dx, bcy = B.cy - dy;
+        if (pointInPoly(bcx, bcy, A.poly)) return true;
+        double g = gap + B.r;
+        double g2 = g * g;
+        for (const auto& e : A.poly.edges) {
+            if (bcx + g < e.minX || bcx - g > e.maxX || bcy + g < e.minY || bcy - g > e.maxY) continue;
+            if (ptSegDist2(bcx, bcy, e.a.x, e.a.y, e.b.x, e.b.y) < g2) return true;
+        }
+        return false;
+    }
+    double g2 = gap * gap;
+    for (const auto& ea : A.poly.edges) {
+        double eaMinX = ea.minX + dx, eaMaxX = ea.maxX + dx;
+        double eaMinY = ea.minY + dy, eaMaxY = ea.maxY + dy;
+        if (eaMaxX + gap < B.minX || B.maxX + gap < eaMinX ||
+            eaMaxY + gap < B.minY || B.maxY + gap < eaMinY) continue;
+        Pt a1{ea.a.x + dx, ea.a.y + dy};
+        Pt a2{ea.b.x + dx, ea.b.y + dy};
+        for (const auto& eb : B.poly.edges) {
+            if (eaMaxX + gap < eb.minX || eb.maxX + gap < eaMinX ||
+                eaMaxY + gap < eb.minY || eb.maxY + gap < eaMinY) continue;
+            if (segStrictIntersect(a1, a2, eb.a, eb.b)) return true;
+            if (ptSegDist2(a1.x, a1.y, eb.a.x, eb.a.y, eb.b.x, eb.b.y) < g2) return true;
+            if (ptSegDist2(a2.x, a2.y, eb.a.x, eb.a.y, eb.b.x, eb.b.y) < g2) return true;
+            if (ptSegDist2(eb.a.x, eb.a.y, a1.x, a1.y, a2.x, a2.y) < g2) return true;
+            if (ptSegDist2(eb.b.x, eb.b.y, a1.x, a1.y, a2.x, a2.y) < g2) return true;
+        }
+    }
+    if (pointInPoly(A.poly.v[0].x + dx, A.poly.v[0].y + dy, B.poly)) return true;
+    if (pointInPoly(B.poly.v[0].x - dx, B.poly.v[0].y - dy, A.poly)) return true;
+    return false;
+}
+
+// Helper: closest point on segment [a, b] to p, returning squared distance
+inline double ptSegClosest(double px, double py, double ax, double ay, double bx, double by,
+                           double& outQx, double& outQy) {
+    double dx = bx - ax, dy = by - ay;
+    double l2 = dx * dx + dy * dy;
+    double t = (l2 > 0.0) ? ((px - ax) * dx + (py - ay) * dy) / l2 : 0.0;
+    if (t < 0.0) t = 0.0;
+    else if (t > 1.0) t = 1.0;
+    outQx = ax + t * dx;
+    outQy = ay + t * dy;
+    double ex = px - outQx, ey = py - outQy;
+    return ex * ex + ey * ey;
+}
+
+// Zero-allocation exact concave penetration depth & separation push direction for Umetani GLS.
+// Returns true iff dist(A + (dx, dy), B) < gap.
+// When true: outPen > 0 is smooth & monotonic in overlap/gap violation; (pushX, pushY) is unit vector pushing A away from B.
+inline bool exactPenetrationOffset(const ExactShape& A, double dx, double dy, const ExactShape& B, double gap,
+                                   double& outPen, double& pushX, double& pushY) {
+    double aMinX = A.minX + dx, aMaxX = A.maxX + dx;
+    double aMinY = A.minY + dy, aMaxY = A.maxY + dy;
+    if (aMaxX + gap <= B.minX || B.maxX + gap <= aMinX ||
+        aMaxY + gap <= B.minY || B.maxY + gap <= aMinY) {
+        outPen = 0.0; pushX = 0.0; pushY = 0.0;
+        return false;
+    }
+
+    auto normPush = [&](double vx, double vy) {
+        double n = std::hypot(vx, vy);
+        if (n > 1e-9) { pushX = vx / n; pushY = vy / n; }
+        else { pushX = -1.0; pushY = 0.0; }
+    };
+
+    if (A.isCircle && B.isCircle) {
+        double need = gap + A.r + B.r;
+        double ddx = (A.cx + dx) - B.cx, ddy = (A.cy + dy) - B.cy;
+        double d2 = ddx * ddx + ddy * ddy;
+        if (d2 >= need * need) { outPen = 0.0; return false; }
+        double d = std::sqrt(d2);
+        outPen = need - d;
+        normPush(ddx, ddy);
+        return true;
+    }
+
+    if (A.isCircle || B.isCircle) {
+        bool aCirc = A.isCircle;
+        double cx = aCirc ? (A.cx + dx) : (B.cx - dx);
+        double cy = aCirc ? (A.cy + dy) : (B.cy - dy);
+        double r = aCirc ? A.r : B.r;
+        const Poly& poly = aCirc ? B.poly : A.poly;
+        bool inside = pointInPoly(cx, cy, poly);
+        double minD2 = 1e30, bestQx = cx, bestQy = cy;
+        for (const auto& e : poly.edges) {
+            double qx, qy;
+            double d2 = ptSegClosest(cx, cy, e.a.x, e.a.y, e.b.x, e.b.y, qx, qy);
+            if (d2 < minD2) { minD2 = d2; bestQx = qx; bestQy = qy; }
+        }
+        double need = r + gap;
+        if (!inside && minD2 >= need * need) { outPen = 0.0; return false; }
+        double d = std::sqrt(minD2);
+        outPen = inside ? (need + d) : (need - d);
+        double vx = inside ? (bestQx - cx) : (cx - bestQx);
+        double vy = inside ? (bestQy - cy) : (cy - bestQy);
+        if (!aCirc) { vx = -vx; vy = -vy; }
+        normPush(vx, vy);
+        return true;
+    }
+
+    // Polygon vs Polygon (concave-exact!)
+    double g2 = gap * gap;
+    double minD2 = 1e30;
+    double bestAx = 0.0, bestAy = 0.0, bestBx = 0.0, bestBy = 0.0;
+    int crossCnt = 0;
+    double ixSum = 0.0, iySum = 0.0;
+
+    for (const auto& ea : A.poly.edges) {
+        double eaMinX = ea.minX + dx, eaMaxX = ea.maxX + dx;
+        double eaMinY = ea.minY + dy, eaMaxY = ea.maxY + dy;
+        if (eaMaxX + gap < B.minX || B.maxX + gap < eaMinX ||
+            eaMaxY + gap < B.minY || B.maxY + gap < eaMinY) continue;
+        Pt a1{ea.a.x + dx, ea.a.y + dy};
+        Pt a2{ea.b.x + dx, ea.b.y + dy};
+        for (const auto& eb : B.poly.edges) {
+            if (eaMaxX + gap < eb.minX || eb.maxX + gap < eaMinX ||
+                eaMaxY + gap < eb.minY || eb.maxY + gap < eaMinY) continue;
+            if (segStrictIntersect(a1, a2, eb.a, eb.b)) {
+                crossCnt++;
+                // Midpoint approximation of crossing for overlap centroid
+                ixSum += 0.25 * (a1.x + a2.x + eb.a.x + eb.b.x);
+                iySum += 0.25 * (a1.y + a2.y + eb.a.y + eb.b.y);
+            }
+            if (crossCnt == 0) {
+                double qx, qy, d2;
+                d2 = ptSegClosest(a1.x, a1.y, eb.a.x, eb.a.y, eb.b.x, eb.b.y, qx, qy);
+                if (d2 < minD2) { minD2 = d2; bestAx = a1.x; bestAy = a1.y; bestBx = qx; bestBy = qy; }
+                d2 = ptSegClosest(a2.x, a2.y, eb.a.x, eb.a.y, eb.b.x, eb.b.y, qx, qy);
+                if (d2 < minD2) { minD2 = d2; bestAx = a2.x; bestAy = a2.y; bestBx = qx; bestBy = qy; }
+                d2 = ptSegClosest(eb.a.x, eb.a.y, a1.x, a1.y, a2.x, a2.y, qx, qy);
+                if (d2 < minD2) { minD2 = d2; bestAx = qx; bestAy = qy; bestBx = eb.a.x; bestBy = eb.a.y; }
+                d2 = ptSegClosest(eb.b.x, eb.b.y, a1.x, a1.y, a2.x, a2.y, qx, qy);
+                if (d2 < minD2) { minD2 = d2; bestAx = qx; bestAy = qy; bestBx = eb.b.x; bestBy = eb.b.y; }
+            }
+        }
+    }
+
+    bool aInB = (crossCnt == 0) && pointInPoly(A.poly.v[0].x + dx, A.poly.v[0].y + dy, B.poly);
+    bool bInA = (crossCnt == 0 && !aInB) && pointInPoly(B.poly.v[0].x - dx, B.poly.v[0].y - dy, A.poly);
+
+    if (crossCnt == 0 && !aInB && !bInA) {
+        if (minD2 >= g2) { outPen = 0.0; return false; }
+        double d = std::sqrt(minD2);
+        outPen = gap - d;
+        normPush(bestAx - bestBx, bestAy - bestBy);
+        return true;
+    }
+
+    // Real overlap or nesting: compute smooth concave vertex penetration depth
+    double maxDepth2 = 0.0;
+    int ovPts = crossCnt;
+    for (const auto& q : A.poly.v) {
+        double vx = q.x + dx, vy = q.y + dy;
+        if (!pointInPoly(vx, vy, B.poly)) continue;
+        ovPts++;
+        ixSum += vx; iySum += vy;
+        double d2m = 1e30;
+        for (const auto& eb : B.poly.edges) {
+            double d2 = ptSegDist2(vx, vy, eb.a.x, eb.a.y, eb.b.x, eb.b.y);
+            if (d2 < d2m) d2m = d2;
+        }
+        if (d2m > maxDepth2) maxDepth2 = d2m;
+    }
+    for (const auto& q : B.poly.v) {
+        double vx = q.x - dx, vy = q.y - dy;
+        if (!pointInPoly(vx, vy, A.poly)) continue;
+        ovPts++;
+        ixSum += q.x; iySum += q.y;
+        double d2m = 1e30;
+        for (const auto& ea : A.poly.edges) {
+            double d2 = ptSegDist2(vx, vy, ea.a.x, ea.a.y, ea.b.x, ea.b.y);
+            if (d2 < d2m) d2m = d2;
+        }
+        if (d2m > maxDepth2) maxDepth2 = d2m;
+    }
+
+    double depth = std::sqrt(maxDepth2);
+    if (depth < 0.25) {
+        // Shallow edge-crossing scissor overlap
+        double ovX = std::min(aMaxX, B.maxX) - std::max(aMinX, B.minX);
+        double ovY = std::min(aMaxY, B.maxY) - std::max(aMinY, B.minY);
+        depth = 0.5 + 0.12 * std::min(std::max(0.0, ovX), std::max(0.0, ovY));
+    }
+    outPen = gap + depth;
+
+    double aCx = 0.5 * (aMinX + aMaxX), aCy = 0.5 * (aMinY + aMaxY);
+    double bCx = 0.5 * (B.minX + B.maxX), bCy = 0.5 * (B.minY + B.maxY);
+    if (ovPts > 0) {
+        double ocx = ixSum / ovPts, ocy = iySum / ovPts;
+        double vx = aCx - ocx, vy = aCy - ocy;
+        if (std::hypot(vx, vy) > 1.0) { normPush(vx, vy); return true; }
+    }
+    normPush(aCx - bCx, aCy - bCy);
+    return true;
+}
+
+// Compute exact Convex Hull + Rotating Calipers orientations:
+// returns up to 3 key angles in [0, pi/2): min-area bbox, min-width bbox, longest hull edge.
+inline std::vector<double> computeRotatingCalipersAngles(const std::vector<Pt>& pts) {
+    std::vector<double> out;
+    if (pts.size() < 3) return out;
+    std::vector<Pt> p = pts;
+    std::sort(p.begin(), p.end(), [](const Pt& a, const Pt& b) {
+        return a.x < b.x || (a.x == b.x && a.y < b.y);
+    });
+    std::vector<Pt> hull;
+    hull.reserve(p.size() * 2);
+    for (const auto& q : p) {
+        while (hull.size() >= 2 && cross2(hull[hull.size() - 2], hull.back(), q) <= 1e-12) hull.pop_back();
+        hull.push_back(q);
+    }
+    size_t lowerSz = hull.size();
+    for (size_t i = p.size(); i-- > 0;) {
+        const auto& q = p[i];
+        while (hull.size() > lowerSz && cross2(hull[hull.size() - 2], hull.back(), q) <= 1e-12) hull.pop_back();
+        hull.push_back(q);
+    }
+    if (hull.size() > 1) hull.pop_back();
+    if (hull.size() < 3) return out;
+
+    double bestArea = 1e30, bestAreaAng = 0.0;
+    double bestMinDim = 1e30, bestMinDimAng = 0.0;
+    double maxEdge2 = -1.0, longHullAng = 0.0;
+
+    for (size_t i = 0; i < hull.size(); ++i) {
+        const Pt& a = hull[i];
+        const Pt& b = hull[(i + 1) % hull.size()];
+        double dx = b.x - a.x, dy = b.y - a.y;
+        double d2 = dx * dx + dy * dy;
+        if (d2 < 1e-12) continue;
+        double ang = std::atan2(-dy, dx);
+        double c = std::cos(ang), s = std::sin(ang);
+        double mnX = 1e30, mxX = -1e30, mnY = 1e30, mxY = -1e30;
+        for (const auto& q : hull) {
+            double rx = q.x * c - q.y * s;
+            double ry = q.x * s + q.y * c;
+            if (rx < mnX) mnX = rx;
+            if (rx > mxX) mxX = rx;
+            if (ry < mnY) mnY = ry;
+            if (ry > mxY) mxY = ry;
+        }
+        double w = mxX - mnX, h = mxY - mnY;
+        double area = w * h;
+        double minD = std::min(w, h);
+        if (area < bestArea) { bestArea = area; bestAreaAng = ang; }
+        if (minD < bestMinDim) { bestMinDim = minD; bestMinDimAng = ang; }
+        if (d2 > maxEdge2) { maxEdge2 = d2; longHullAng = ang; }
+    }
+    auto addNorm = [&](double a) {
+        a = std::fmod(a, PI * 0.5);
+        if (a < 0.0) a += PI * 0.5;
+        for (double prev : out) {
+            double diff = std::fabs(prev - a);
+            diff = std::min(diff, PI * 0.5 - diff);
+            if (diff < 0.008) return;
+        }
+        out.push_back(a);
+    };
+    addNorm(bestAreaAng);
+    addNorm(bestMinDimAng);
+    addNorm(longHullAng);
+    return out;
+}
+
 // Strict verifier matching BOTH FabricLab-V4-Plus/src/geometry.js AND official BTC spec
 inline bool verifySolution(const Problem& prob, const std::vector<PlacementOut>& placements, int expectedN) {
     if (expectedN == 0) return placements.empty();

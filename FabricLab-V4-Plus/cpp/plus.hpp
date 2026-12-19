@@ -87,6 +87,14 @@ public:
         return s;
     }
 
+    struct MemEntry {
+        int k = 0;
+        double energy = 0.0;
+        std::vector<PlacedItem> placed;
+    };
+
+    const std::vector<MemEntry>& nearMemory() const { return memory_; }
+
     void remember(int k, const V3State& state) {
         if (state.missing.empty() || static_cast<int>(state.missing.size()) > prob_.totalQty * 2 || state.placed.empty()) return;
         double mArea = 0.0;
@@ -213,12 +221,6 @@ public:
     }
 
 private:
-    struct MemEntry {
-        int k = 0;
-        double energy = 0.0;
-        std::vector<PlacedItem> placed;
-    };
-
     Problem& prob_;
     V3Solver& v3_;
     V4Solver& v4_;

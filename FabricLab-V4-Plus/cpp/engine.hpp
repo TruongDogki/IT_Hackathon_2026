@@ -7,9 +7,11 @@
 #include <cmath>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <thread>
 
 namespace flab {
 
@@ -24,7 +26,11 @@ inline Snapshot solveHFPRProblem(
     uint32_t initialSeed,
     const std::function<void(const Snapshot&)>& emit,
     std::atomic<bool>* cancelFlag,
-    const std::vector<hfpr::PlacementOut>* warm = nullptr, int warmN = 0
+    const std::vector<hfpr::PlacementOut>* warm = nullptr, int warmN = 0,
+    const hfpr::WarmNear* warmNear = nullptr,
+    std::vector<hfpr::PlacementOut>* outRawBest = nullptr,
+    bool polishOnly = false,
+    const std::vector<hfpr::PlacementOut>* warmAlt = nullptr
 ) {
     Clock clock;
     clock.start = std::chrono::steady_clock::now();
@@ -162,6 +168,7 @@ inline Snapshot solveHFPRProblem(
             if (!verifyPlacements(prob, cand, gainN)) return;
             bestN = gainN;
             bestOut = std::move(cand);
+            if (outRawBest) *outRawBest = pls;
             bestMethod = mapTag(tag);
             lastStats = fillStats(hs);
             attempt = std::max(attempt + 1, hs.globalRestarts + hs.alnsRounds);
@@ -175,7 +182,7 @@ inline Snapshot solveHFPRProblem(
             attempt = std::max(attempt, progAttempt + hs.alnsRounds);
             if (emit) emit(makeSnap("search", el));
         },
-        cancelFlag, warm, warmN
+        cancelFlag, warm, warmN, warmNear, polishOnly, warmAlt
     );
 
     lastStats = fillStats(solver.stats);
@@ -185,6 +192,7 @@ inline Snapshot solveHFPRProblem(
         if (verifyPlacements(prob, cand, outN)) {
             bestN = outN;
             bestOut = std::move(cand);
+            if (outRawBest) *outRawBest = finalPls;
         }
     }
     if (!emittedInitial && emit) {
@@ -216,11 +224,21 @@ inline Snapshot solveProblem(
     Clock clock;
     clock.start = std::chrono::steady_clock::now();
     clock.budgetMs = std::min(110.0, seconds) * 1000.0;
+    bool hasAnyCircles = false;
+    for (const auto& t : prob.types) if (t.isCircle) hasAnyCircles = true;
+    const bool parallelV5 = v5 && total.budgetMs >= 850.0;
+    const double phase1Ms = total.budgetMs * 0.76;
     if (v5) {
-        // Front-load construction on short runs. Reserve the rest for exact repair.
         clock.start = total.start;
-        clock.budgetMs = total.budgetMs < 850 ? total.budgetMs :
-            std::min(total.budgetMs * 0.72, 1300.0 + total.budgetMs * 0.29);
+        if (parallelV5) {
+            // Cooperative 2-thread V5: V4+ runs full budget on polygons (fast-path on circles)
+            // concurrently with HFPR Phase 1 -> Phase 2 Champion Fusion & GLS/ALNS Polish!
+            clock.budgetMs = hasAnyCircles
+                ? std::min(total.budgetMs * 0.22, 700.0)
+                : (total.budgetMs * 0.98);
+        } else {
+            clock.budgetMs = total.budgetMs;
+        }
     }
     clock.cancelFlag = cancelFlag;
 
@@ -230,6 +248,164 @@ inline Snapshot solveProblem(
     const double A = prob.setArea;
     const bool enhanced = v5 || (mode == "v4plus");
     const bool plus = enhanced || (mode == "v3plus") || (mode == "v4");
+
+    // Thread-safe shared coordinator for Cooperative 2-Thread Parallel V5
+    std::mutex coordMtx;
+    Snapshot sharedBest;
+    int sharedBestN = -1;
+    bool sharedBaseEmitted = false;
+    double sharedLastSearch = 0.0;
+    int sharedV4BestN = 0;
+    std::vector<hfpr::PlacementOut> sharedV4Warm;
+    hfpr::WarmNear sharedV4Near;
+    bool sharedV4HasNear = false;
+    int hfprWorkerAttempt = 0;
+    Stats hfprWorkerStats;
+    hfprWorkerStats.hfpr.enabled = true;
+
+    auto publishParallel = [&](const Snapshot& sn, bool isSearch) {
+        std::lock_guard<std::mutex> lk(coordMtx);
+        double el = total.elapsedSec();
+        if (isSearch) {
+            if (emit && sharedBaseEmitted && el - sharedLastSearch >= 0.25) {
+                sharedLastSearch = el;
+                Snapshot prog = sn;
+                prog.phase = "search";
+                prog.n = std::max(0, sharedBestN);
+                prog.method = sharedBest.method;
+                prog.elapsed = el;
+                prog.placements.clear();
+                prog.trace.clear();
+                emit(prog);
+            }
+            return;
+        }
+        if (!sharedBaseEmitted) {
+            sharedBaseEmitted = true;
+            if (sn.n > sharedBestN) {
+                sharedBestN = sn.n;
+                sharedBest = sn;
+            }
+            if (emit) {
+                Snapshot baseSn = sharedBest;
+                baseSn.phase = "base";
+                baseSn.elapsed = el;
+                emit(baseSn);
+            }
+        } else if (sn.n > sharedBestN) {
+            sharedBestN = sn.n;
+            sharedBest = sn;
+            sharedBest.phase = "gain";
+            sharedBest.elapsed = el;
+            if (emit) emit(sharedBest);
+        }
+    };
+
+    auto packV4Warm = [&](const std::vector<PlacedItem>& src) {
+        std::vector<hfpr::PlacementOut> out;
+        out.reserve(src.size());
+        for (const auto& a : src) {
+            const auto& t = prob.types[a.typeIdx];
+            const auto& v = t.views[a.varIdx];
+            out.push_back({a.copy / t.quantity + 1, a.typeIdx, t.isCircle ? 0.0 : v.angle,
+                           a.x - v.minx, a.y - v.miny});
+        }
+        return out;
+    };
+
+    // Launch HFPR concurrently at t=0.00s in Parallel V5 mode!
+    std::thread hfprThread;
+    struct ThreadJoiner {
+        std::thread& t;
+        ~ThreadJoiner() { if (t.joinable()) t.join(); }
+    } hfprJoiner{hfprThread};
+    if (parallelV5) {
+        Problem probCopy = prob;
+        hfprThread = std::thread([&, probCopy = std::move(probCopy)]() {
+            auto hfprRelay = [&](const Snapshot& sn) {
+                publishParallel(sn, sn.phase == "search");
+            };
+            double p1Sec = hasAnyCircles
+                ? std::max(0.2, (total.budgetMs * 0.98 - total.nowMs()) / 1000.0)
+                : std::max(0.2, (phase1Ms - total.nowMs()) / 1000.0);
+            std::vector<hfpr::PlacementOut> hfprRawBest;
+            auto p1End = solveHFPRProblem(probCopy, p1Sec, initialSeed, hfprRelay,
+                                          cancelFlag, nullptr, 0, nullptr, &hfprRawBest);
+            publishParallel(p1End, false);
+            hfprWorkerAttempt += p1End.attempt;
+            hfprWorkerStats = p1End.stats;
+
+            // Phase 2 Cooperative Champion Fusion & GLS/ALNS/TailRebuild Polish!
+            double remSec = (total.budgetMs * 0.99 - total.nowMs()) / 1000.0;
+            int curGlobalN = 0;
+            int v4SnapN = 0;
+            std::vector<hfpr::PlacementOut> v4SnapWarm;
+            hfpr::WarmNear v4SnapNear;
+            bool hasV4SnapNear = false;
+            {
+                std::lock_guard<std::mutex> lk(coordMtx);
+                curGlobalN = std::max(0, sharedBestN);
+                v4SnapN = sharedV4BestN;
+                v4SnapWarm = sharedV4Warm;
+                if (sharedV4HasNear) {
+                    v4SnapNear = sharedV4Near;
+                    hasV4SnapNear = true;
+                }
+            }
+            if (!hasAnyCircles && remSec >= 0.22 && curGlobalN < limit && !total.expired()) {
+                const std::vector<hfpr::PlacementOut>* warmPtr = nullptr;
+                const std::vector<hfpr::PlacementOut>* warmAltPtr = nullptr;
+                int warmNVal = 0;
+                bool polishedV4 = false;
+                if (v4SnapN >= p1End.n && v4SnapN > 0 && !v4SnapWarm.empty()) {
+                    warmPtr = &v4SnapWarm;
+                    warmNVal = v4SnapN;
+                    polishedV4 = true;
+                    if (p1End.n == v4SnapN && !hfprRawBest.empty()) warmAltPtr = &hfprRawBest;
+                } else if (p1End.n > 0 && !hfprRawBest.empty()) {
+                    warmPtr = &hfprRawBest;
+                    warmNVal = p1End.n;
+                }
+                const hfpr::WarmNear* nearPtr =
+                    (hasV4SnapNear && warmNVal > 0 && v4SnapNear.targetN == warmNVal + 1)
+                    ? &v4SnapNear : nullptr;
+                double p2Budget = (!polishedV4 && remSec > 0.7) ? (remSec * 0.55) : remSec;
+                auto p2End = solveHFPRProblem(probCopy, p2Budget, initialSeed + 101u, hfprRelay,
+                                              cancelFlag, warmPtr, warmNVal, nearPtr, nullptr,
+                                              true, warmAltPtr);
+                publishParallel(p2End, false);
+                hfprWorkerAttempt += p2End.attempt;
+                hfprWorkerStats.hfpr.importedN = std::max(hfprWorkerStats.hfpr.importedN, p2End.stats.hfpr.importedN);
+                hfprWorkerStats.hfpr.upwardGains += p2End.stats.hfpr.upwardGains;
+                hfprWorkerStats.hfpr.contGainMm += p2End.stats.hfpr.contGainMm;
+
+                // If V4+ caught up or improved during Phase 2, polish its fresh champion too!
+                double rem2 = (total.budgetMs * 0.99 - total.nowMs()) / 1000.0;
+                if (rem2 >= 0.22 && !total.expired()) {
+                    int lateV4N = 0, lateBestN = 0;
+                    std::vector<hfpr::PlacementOut> lateV4Warm;
+                    {
+                        std::lock_guard<std::mutex> lk(coordMtx);
+                        lateBestN = std::max(0, sharedBestN);
+                        lateV4N = sharedV4BestN;
+                        if (lateV4N >= lateBestN && (!polishedV4 || lateV4N > v4SnapN)) {
+                            lateV4Warm = sharedV4Warm;
+                        }
+                    }
+                    if (!lateV4Warm.empty() && lateBestN < limit) {
+                        auto p2b = solveHFPRProblem(probCopy, rem2, initialSeed, hfprRelay,
+                                                    cancelFlag, &lateV4Warm, lateV4N, nullptr, nullptr,
+                                                    true, nullptr);
+                        publishParallel(p2b, false);
+                        hfprWorkerAttempt += p2b.attempt;
+                        hfprWorkerStats.hfpr.importedN = std::max(hfprWorkerStats.hfpr.importedN, p2b.stats.hfpr.importedN);
+                        hfprWorkerStats.hfpr.upwardGains += p2b.stats.hfpr.upwardGains;
+                        hfprWorkerStats.hfpr.contGainMm += p2b.stats.hfpr.contGainMm;
+                    }
+                }
+            }
+        });
+    }
 
     Stats stats;
     RepairContext repairCtx(prob, stats, clock, enhanced);
@@ -295,9 +471,53 @@ inline Snapshot solveProblem(
     }
     best = buildOutput(prob, base);
     if (!verifyPlacements(prob, best, n)) {
+        if (hfprThread.joinable()) hfprThread.join();
         throw std::runtime_error("Bố cục theo hàng chưa đạt kiểm tra");
     }
-    if (emit) emit(makeSnapshot("base"));
+    if (parallelV5) {
+        {
+            std::lock_guard<std::mutex> lk(coordMtx);
+            if (n > sharedV4BestN) {
+                sharedV4BestN = n;
+                sharedV4Warm = packV4Warm(base);
+            }
+        }
+        publishParallel(makeSnapshot("base"), false);
+    } else if (emit) {
+        emit(makeSnapshot("base"));
+    }
+
+    auto syncV4Near = [&]() {
+        if (!parallelV5 || !fusion) return;
+        for (const auto& mem : fusion->nearMemory()) {
+            if (mem.k != n + 1 || mem.placed.empty()) continue;
+            std::vector<int> cnt(prob.types.size(), 0);
+            for (const auto& a : mem.placed) cnt[a.typeIdx]++;
+            std::vector<int> miss;
+            bool okCnt = true;
+            for (const auto& t : prob.types) {
+                int need = (n + 1) * t.quantity;
+                if (cnt[t.typeIdx] > need) { okCnt = false; break; }
+                for (int c = cnt[t.typeIdx]; c < need; ++c) miss.push_back(t.typeIdx);
+            }
+            if (okCnt && !miss.empty() && miss.size() <= 5) {
+                hfpr::WarmNear wn;
+                wn.targetN = n + 1;
+                wn.missing = std::move(miss);
+                wn.placed.reserve(mem.placed.size());
+                for (const auto& a : mem.placed) {
+                    const auto& t = prob.types[a.typeIdx];
+                    const auto& v = t.views[a.varIdx];
+                    wn.placed.push_back({1, a.typeIdx, t.isCircle ? 0.0 : v.angle,
+                                         a.x - v.minx, a.y - v.miny});
+                }
+                std::lock_guard<std::mutex> lk(coordMtx);
+                sharedV4Near = std::move(wn);
+                sharedV4HasNear = true;
+                break;
+            }
+        }
+    };
 
     for (uint32_t seed = initialSeed; n < limit && !clock.expired(); ++seed) {
         attempt++;
@@ -399,15 +619,53 @@ inline Snapshot solveProblem(
                 best = std::move(candidate);
                 n = target;
                 if (v3) stats.missing.clear();
-                if (emit) emit(makeSnapshot("gain"));
+                if (parallelV5) {
+                    {
+                        std::lock_guard<std::mutex> lk(coordMtx);
+                        if (n > sharedV4BestN) {
+                            sharedV4BestN = n;
+                            sharedV4Warm = packV4Warm(incumbent);
+                            sharedV4HasNear = false;
+                        }
+                    }
+                    publishParallel(makeSnapshot("gain"), false);
+                } else if (emit) {
+                    emit(makeSnapshot("gain"));
+                }
             }
+        }
+
+        if (parallelV5 && (doRepair || total.nowMs() >= phase1Ms - 300.0)) {
+            syncV4Near();
+        }
+        if (parallelV5) {
+            std::lock_guard<std::mutex> lk(coordMtx);
+            if (sharedBestN >= limit) break;
         }
 
         double nowEl = clock.elapsedSec();
         if (nowEl - lastEmit > 0.25) {
             lastEmit = nowEl;
-            if (emit) emit(makeSnapshot("search"));
+            if (parallelV5) publishParallel(makeSnapshot("search"), true);
+            else if (emit) emit(makeSnapshot("search"));
         }
+    }
+
+    if (parallelV5) {
+        if (hfprThread.joinable()) hfprThread.join();
+        Snapshot result;
+        {
+            std::lock_guard<std::mutex> lk(coordMtx);
+            result = (sharedBestN >= 0) ? sharedBest : makeSnapshot("done");
+            if (result.n < n) result = makeSnapshot("done");
+        }
+        result.phase = "done";
+        result.elapsed = total.elapsedSec();
+        result.attempt = attempt + hfprWorkerAttempt;
+        result.stats.hfpr = hfprWorkerStats.hfpr;
+        result.stats.hfpr.enabled = true;
+        if (n > 0) result.stats.hfpr.importedN = std::max(result.stats.hfpr.importedN, n);
+        return result;
     }
 
     Snapshot result = makeSnapshot("done");
@@ -439,8 +697,38 @@ inline Snapshot solveProblem(
             if (emit) emit(result);
         }
     };
+    hfpr::WarmNear warmNear;
+    bool hasNear = false;
+    if (fusion) {
+        for (const auto& mem : fusion->nearMemory()) {
+            if (mem.k != n + 1 || mem.placed.empty()) continue;
+            std::vector<int> cnt(prob.types.size(), 0);
+            for (const auto& a : mem.placed) cnt[a.typeIdx]++;
+            std::vector<int> miss;
+            bool okCnt = true;
+            for (const auto& t : prob.types) {
+                int need = (n + 1) * t.quantity;
+                if (cnt[t.typeIdx] > need) { okCnt = false; break; }
+                for (int c = cnt[t.typeIdx]; c < need; ++c) miss.push_back(t.typeIdx);
+            }
+            if (okCnt && !miss.empty() && miss.size() <= 5) {
+                warmNear.targetN = n + 1;
+                warmNear.missing = std::move(miss);
+                warmNear.placed.reserve(mem.placed.size());
+                for (const auto& a : mem.placed) {
+                    const auto& t = prob.types[a.typeIdx];
+                    const auto& v = t.views[a.varIdx];
+                    warmNear.placed.push_back({1, a.typeIdx, t.isCircle ? 0.0 : v.angle,
+                                               a.x - v.minx, a.y - v.miny});
+                }
+                hasNear = true;
+                break;
+            }
+        }
+    }
     auto end = solveHFPRProblem(prob, (total.budgetMs - total.nowMs()) / 1000,
-                                initialSeed, relay, cancelFlag, &warm, n);
+                                initialSeed, relay, cancelFlag, &warm, n,
+                                hasNear ? &warmNear : nullptr);
     relay(end);
     result.phase = "done";
     result.elapsed = total.elapsedSec();
